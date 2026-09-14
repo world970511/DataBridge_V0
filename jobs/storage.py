@@ -144,6 +144,11 @@ def _find_table(cur, table_name: str) -> Optional[int]:
     )
     found = cur.fetchone()
     if not found:
+        cur.execute(
+            "SELECT 1 FROM catalog_tables WHERE table_name = %s AND load_status <> 'loaded'", (table_name,)
+        )
+        if cur.fetchone():
+            raise ValueError(f"'{table_name}'은(는) 파일에서 등록한 테이블과 이름이 같습니다. 다른 이름을 사용해 주세요.")
         return None
     if found[1] != _OWNER_MARK:
         raise ValueError(

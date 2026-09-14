@@ -83,6 +83,49 @@ def df_to_pg_types(df: pd.DataFrame) -> list[tuple[str, str]]:
     return result
 
 
+def build_catalog_entry(
+    table_name: str,
+    df: pd.DataFrame,
+    file_path: str,
+    file_type: str,
+    data_category: str,
+    refresh_metadata: bool = True,
+) -> dict:
+    """
+    register_table()에 넘길 인자를 생성.
+
+    refresh_metadata가 False이면 설명, 태그, 샘플 값을 새로 만들지 않아 카탈로그의 기존 값이 유지됩니다.
+    """
+    entry = dict(
+        table_name=table_name,
+        source_file=file_path,
+        file_type=file_type,
+        row_count=len(df),
+        column_count=len(df.columns),
+        columns_json=[{"name": col, "dtype": str(df[col].dtype)} for col in df.columns],
+    )
+    if not refresh_metadata:
+        return entry
+    try:
+        from watcher.metadata_generator import generate_rich_metadata
+        metadata = generate_rich_metadata(
+            df=df, table_name=table_name, source_file=file_path, data_category=data_category,
+        )
+    except Exception as e:
+        logger.warning(f"Metadata generation failed for {table_name}, registering with basic info: {e}")
+        return entry
+    entry.update(
+        description=metadata.description,
+        data_category=metadata.data_category,
+        tags=metadata.tags,
+        column_descriptions=metadata.column_descriptions,
+        sample_values=metadata.sample_values,
+        numeric_ratio=metadata.numeric_ratio,
+        avg_text_length=metadata.avg_text_length,
+    )
+    return entry
+
+
 def log_file_process(
     file_path: str,
     file_type: str,

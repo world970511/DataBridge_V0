@@ -19,7 +19,9 @@ import pandas as pd
 
 from db.connection import get_connection
 from catalog.catalog import register_table
+from privacy.store import record_pending_columns
 from watcher.loader._utils import (
+    build_catalog_entry,
     check_table_name,
     sanitize_table_name,
     log_file_process,
@@ -69,7 +71,50 @@ def detect_separator(file_path: str) -> str:
         return ","
 
 
-def load_csv(file_path: str, data_category: str = "statistics") -> Optional[str]:
+def _read_table(file_path: str) -> pd.DataFrame:
+    """파일을 읽어 컬럼명을 정리. 데이터가 없으면 ValueError."""
+    df = _read_csv(file_path, detect_separator(file_path))
+    if df.empty:
+        raise ValueError("Empty file")
+    df.columns = [sanitize_table_name(str(c)) for c in df.columns]
+    return df
+
+
+def _log_failure(file_path: str, action: str, table_name: str, error: Exception):
+    logger.exception(f"CSV {action} failed: {file_path}")
+    log_file_process(file_path, "csv", action, table_name, "failed", str(error))
+
+    from notifications.dispatcher import emit_event
+    emit_event("file.failed", {"file": Path(file_path).name, "error": str(error)[:300]})
+
+
+def register_csv(file_path: str, data_category: str = "statistics") -> Optional[str]:
+    """
+    CSV/TSV 파일의 컬럼과 설명만 카탈로그에 등록 (DB 테이블은 만들지 않음).
+
+    실제 테이블은 처음 사용할 때 on_demand_loader가 load_csv()로 만듭니다.
+
+    Returns: 등록된 테이블 이름 또는 실패 시 None.
+    """
+    table_name = sanitize_table_name(Path(file_path).stem)
+    try:
+        df = _read_table(file_path)
+        register_table(
+            **build_catalog_entry(table_name, df, file_path, "csv", data_category),
+            load_status="pending",
+        )
+        record_pending_columns(table_name, df)
+        log_file_process(file_path, "csv", "register", table_name, "success")
+        logger.info(f"CSV registered (pending): {file_path} → {table_name} ({len(df)} rows)")
+        return table_name
+    except Exception as e:
+        _log_failure(file_path, "register", table_name, e)
+        return None
+
+
+def load_csv(
+    file_path: str, data_category: str = "statistics", refresh_metadata: bool = True
+) -> Optional[str]:
     """
     CSV/TSV 파일을 pandas DataFrame으로 읽어 PostgreSQL 테이블로 적재.
 
@@ -82,6 +127,7 @@ def load_csv(file_path: str, data_category: str = "statistics") -> Optional[str]
         file_path: CSV/TSV 파일 경로.
         data_category: content_analyzer가 결정한 카테고리 (기본 "statistics").
                        스마트 분류기에서 전달됩니다.
+        refresh_metadata: False이면 카탈로그의 기존 설명과 태그를 유지.
 
     Returns: 생성된 테이블 이름 문자열 또는 실패 시 None.
     """
@@ -89,60 +135,11 @@ def load_csv(file_path: str, data_category: str = "statistics") -> Optional[str]
     table_name = sanitize_table_name(path.stem)
 
     try:
-        # 구분자 자동 감지
-        sep = detect_separator(file_path)
-
-        # 인코딩 시도: utf-8 → cp949 (한글 파일)
-        df = _read_csv(file_path, sep)
-
-        if df.empty:
-            logger.warning(f"Empty CSV: {file_path}")
-            log_file_process(file_path, "csv", "load_to_db", table_name, "failed", "Empty file")
-            return None
-
-        # 컬럼명 정리
-        df.columns = [sanitize_table_name(str(c)) for c in df.columns]
-
-        # DB에 적재
+        df = _read_table(file_path)
         _create_and_load(table_name, df)
-
-        # Rich Catalog 메타데이터 생성
-        try:
-            from watcher.metadata_generator import generate_rich_metadata
-            metadata = generate_rich_metadata(
-                df=df,
-                table_name=table_name,
-                source_file=file_path,
-                data_category=data_category,
-            )
-        except Exception as meta_err:
-            logger.warning(f"Metadata generation failed, registering with basic info: {meta_err}")
-            metadata = None
-
-        # 카탈로그 등록 (확장된 메타데이터 포함)
-        columns_info = [
-            {"name": col, "dtype": str(df[col].dtype)}
-            for col in df.columns
-        ]
-        register_kwargs = dict(
-            table_name=table_name,
-            source_file=file_path,
-            file_type="csv",
-            row_count=len(df),
-            column_count=len(df.columns),
-            columns_json=columns_info,
-        )
-        if metadata:
-            register_kwargs.update(
-                description=metadata.description,
-                data_category=metadata.data_category,
-                tags=metadata.tags,
-                column_descriptions=metadata.column_descriptions,
-                sample_values=metadata.sample_values,
-                numeric_ratio=metadata.numeric_ratio,
-                avg_text_length=metadata.avg_text_length,
-            )
-        register_table(**register_kwargs)
+        register_table(**build_catalog_entry(
+            table_name, df, file_path, "csv", data_category, refresh_metadata
+        ))
 
         log_file_process(file_path, "csv", "load_to_db", table_name, "success")
         logger.info(f"CSV loaded: {file_path} → {table_name} ({len(df)} rows)")
@@ -153,12 +150,7 @@ def load_csv(file_path: str, data_category: str = "statistics") -> Optional[str]
         return table_name
 
     except Exception as e:
-        logger.exception(f"Failed to load CSV: {file_path}")
-        log_file_process(file_path, "csv", "load_to_db", table_name, "failed", str(e))
-
-        from notifications.dispatcher import emit_event
-        emit_event("file.failed", {"file": path.name, "error": str(e)[:300]})
-
+        _log_failure(file_path, "load_to_db", table_name, e)
         return None
 
 

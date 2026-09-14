@@ -3,7 +3,7 @@
 
 config/classification.yaml에 정의된 규칙(패턴 → 액션 매핑)을 기반으로
 파일 확장자를 분석하여 세 가지 액션 중 하나를 결정합니다:
-- load_to_db: CSV/Excel → PostgreSQL 적재 (csv_loader, excel_loader)
+- load_to_db: CSV/Excel → 카탈로그에 등록. 실제 적재는 처음 사용할 때 (on_demand_loader)
 - register_for_search: PDF/DOCX/TXT → 텍스트 추출 후 ChromaDB 저장 (document_loader)
 - ignore: 임시 파일, 시스템 파일 등 무시
 
@@ -148,8 +148,8 @@ def _route_to_db_loader(file_path: str, file_type: str):
     0) 이미 적재한 내용과 같은 파일이면 건너뜀 (DB에서 수정한 데이터 보존)
     1) 파일에서 DataFrame을 읽어 content_analyzer로 내용 분석
     2) 카테고리가 "document" 또는 "reference"이면 문서 파이프라인으로 전환
-    3) "statistics" 또는 "log"이면 기존 DB 로더로 전달 (data_category 포함)
-    4) 분석 실패 시 기본 동작(DB 적재)으로 폴백
+    3) "statistics" 또는 "log"이면 등록, 이미 적재된 파일이면 다시 적재
+    4) 분석 실패 시에도 3)과 같이 처리
     """
     from watcher.file_state import clear_state, compute_hash, is_already_loaded
 
@@ -163,9 +163,9 @@ def _route_to_db_loader(file_path: str, file_type: str):
     df = _read_dataframe_for_analysis(file_path, file_type)
 
     if df is None or df.empty:
-        # 분석 불가 시 기본 동작 (DB 적재)
+        # 분석 불가 시 기본 동작 (등록 또는 재적재)
         logger.debug(f"Cannot analyze content, falling back to DB: {file_path}")
-        _load_to_db_directly(file_path, file_type, content_hash=content_hash)
+        _load_or_register(file_path, file_type, content_hash=content_hash)
         return
 
     try:
@@ -191,8 +191,8 @@ def _route_to_db_loader(file_path: str, file_type: str):
                 file_path, file_type, df, analysis.data_category
             )
         else:
-            # 통계형 데이터 → 기존 DB 적재 (data_category 전달)
-            _load_to_db_directly(
+            # 통계형 데이터 → 등록 또는 재적재 (data_category 전달)
+            _load_or_register(
                 file_path, file_type, data_category=analysis.data_category,
                 content_hash=content_hash,
             )
@@ -201,7 +201,7 @@ def _route_to_db_loader(file_path: str, file_type: str):
         logger.warning(
             f"Smart classification failed, falling back to DB: {file_path} ({e})"
         )
-        _load_to_db_directly(file_path, file_type, content_hash=content_hash)
+        _load_or_register(file_path, file_type, content_hash=content_hash)
 
 
 def _read_dataframe_for_analysis(
@@ -257,35 +257,41 @@ def _read_dataframe_for_analysis(
         return None
 
 
-def _load_to_db_directly(
+def _load_or_register(
     file_path: str, file_type: str, data_category: str = "statistics",
     content_hash: Optional[str] = None,
 ):
     """
-    기존 DB 로더를 호출하여 파일을 PostgreSQL에 적재.
+    처음 보는 파일은 카탈로그에 등록만 하고, 이미 적재된 파일은 새 내용으로 다시 적재.
 
-    적재에 성공하면 content_hash를 기록하여 같은 내용이 다시 적재되지 않도록 합니다.
+    등록만 한 파일은 처음 사용할 때 on_demand_loader가 적재합니다. 이미 사용 중인 테이블을
+    대기 상태로 되돌리면 배치 등이 이전 내용을 읽을 수 있으므로 바로 다시 적재합니다.
+    성공하면 content_hash를 기록하여 같은 내용을 다시 처리하지 않도록 합니다.
 
     Args:
         file_path: 파일 경로.
         file_type: 파일 유형 ('csv' 또는 'excel').
         data_category: content_analyzer가 결정한 카테고리 (기본 "statistics").
-        content_hash: 적재 전에 계산한 파일 해시. None이면 기록하지 않습니다.
+        content_hash: 처리 전에 계산한 파일 해시. None이면 기록하지 않습니다.
     """
-    tables: list[str] = []
-    if file_type == "csv":
-        from watcher.loader.csv_loader import load_csv
-        table = load_csv(file_path, data_category=data_category)
-        tables = [table] if table else []
-    elif file_type == "excel":
-        from watcher.loader.excel_loader import load_excel
-        tables = load_excel(file_path, data_category=data_category)
-    else:
+    if file_type not in ("csv", "excel"):
         logger.warning(f"No DB loader for type: {file_type}")
+        return
 
-    if tables:
-        from watcher.file_state import mark_loaded
-        mark_loaded(file_path, content_hash, tables)
+    from watcher.file_state import mark_loaded
+    from watcher.loader import csv_loader, excel_loader
+    from watcher.loader.on_demand_loader import has_table, source_lock
+
+    with source_lock(file_path):
+        in_use = has_table(file_path, file_type)
+        if file_type == "csv":
+            process = csv_loader.load_csv if in_use else csv_loader.register_csv
+        else:
+            process = excel_loader.load_excel if in_use else excel_loader.register_excel
+        result = process(file_path, data_category=data_category)
+        tables = [result] if isinstance(result, str) else result
+        if tables:
+            mark_loaded(file_path, content_hash, tables)
 
 
 def _route_spreadsheet_as_document(
@@ -316,9 +322,9 @@ def _route_spreadsheet_as_document(
         logger.exception(
             f"Failed to route spreadsheet as document: {file_path} ({e})"
         )
-        # 폴백: DB에 적재
+        # 폴백: 테이블로 처리
         logger.info(f"Falling back to DB loader: {file_path}")
-        _load_to_db_directly(file_path, file_type)
+        _load_or_register(file_path, file_type)
 
 
 def _read_full_dataframe(file_path: str, file_type: str) -> Optional[pd.DataFrame]:

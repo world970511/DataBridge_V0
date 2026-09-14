@@ -187,6 +187,9 @@ def view_original(username: str, table_name: str, search: str = "", reason: str 
         if not cur.fetchone():
             raise AccessDenied("개인정보 열람 대상 테이블이 아닙니다.")
 
+        from watcher.loader.on_demand_loader import ensure_loaded
+        ensure_loaded(f"SELECT 1 FROM {_quote(table_name)}")
+
         sql = f"SELECT * FROM public.{_quote(table_name)} AS t"
         params: tuple = ()
         if search.strip():

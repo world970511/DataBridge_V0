@@ -30,6 +30,9 @@ CREATE TABLE IF NOT EXISTS scheduler_state (
 );
 INSERT INTO scheduler_state (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
 
+-- 기본값이 loaded이므로 이미 적재된 기존 테이블은 다시 적재하지 않음
+ALTER TABLE catalog_tables ADD COLUMN IF NOT EXISTS load_status VARCHAR(20) NOT NULL DEFAULT 'loaded';
+
 ALTER TABLE batch_jobs ADD COLUMN IF NOT EXISTS job_type VARCHAR(50) NOT NULL DEFAULT 'sql';
 ALTER TABLE batch_jobs ADD COLUMN IF NOT EXISTS params JSONB NOT NULL DEFAULT '{}';
 """

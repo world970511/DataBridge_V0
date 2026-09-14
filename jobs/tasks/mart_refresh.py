@@ -136,7 +136,9 @@ def _check_replaceable(name: str):
     with get_cursor() as cur:
         cur.execute(
             "SELECT c.file_type FROM pg_class t LEFT JOIN catalog_tables c ON c.table_name = t.relname "
-            "WHERE t.relnamespace = 'public'::regnamespace AND t.relname = %s", (name,),
+            "WHERE t.relnamespace = 'public'::regnamespace AND t.relname = %s "
+            "UNION ALL SELECT file_type FROM catalog_tables WHERE table_name = %s AND load_status <> 'loaded'",
+            (name, name),
         )
         found = cur.fetchone()
     if found and found[0] != "mart":
