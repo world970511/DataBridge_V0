@@ -2,66 +2,58 @@
 배치 작업 스케줄러.
 
 batch_jobs 테이블에 등록된 활성 작업을 cron 표현식에 따라 주기적으로 실행합니다.
-스레드 기반 스케줄러로 동작하며, 앱 시작 시 start()로 시작하고 종료 시 stop()으로 중지합니다.
-
-외부 의존 없이 threading + time 기반으로 동작합니다.
-(APScheduler가 설치되어 있으면 고급 스케줄링 사용 가능하지만, 폐쇄망 환경을 고려하여 기본 구현 제공)
+worker 프로세스(app/main.py)가 start()/stop()으로 스레드를 관리합니다.
+외부 의존 없이 threading 기반으로 동작합니다.
 
 동작 방식:
-    1. 매 60초마다 batch_jobs에서 활성 작업 목록을 조회
-    2. 각 작업의 cron_expr과 현재 시각을 비교
-    3. 실행 시각이 맞으면 executor.execute_job()으로 실행
-    4. 동시 실행 방지: 이미 실행 중인 작업은 건너뜀
+    1. 매분 정각에 scheduler_state에 heartbeat를 남기고 사용 여부(enabled)를 확인
+    2. batch_jobs에서 활성 작업 목록을 조회
+    3. 각 작업의 cron_expr을 SCHEDULER_TIMEZONE(기본 Asia/Seoul) 기준 현재 시각과 비교
+    4. 실행 시각이 맞으면 executor.execute_job()으로 실행
+    5. 동시 실행 방지: 이미 실행 중인 작업은 건너뜀
 
-사용 예시:
-    from jobs.scheduler import start, stop
-
-    # 앱 시작 시
-    start()
-
-    # 앱 종료 시
-    stop()
+UI는 다른 프로세스에서 동작하므로 get_status()와 set_enabled()로 DB를 통해
+상태를 조회하고 제어합니다. worker가 꺼져 있던 동안의 작업은 나중에 실행되지 않습니다.
 """
 
 import logging
 import threading
-import time
-from datetime import datetime
+from datetime import datetime, timezone, tzinfo
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 logger = logging.getLogger(__name__)
 
-# 스케줄러 상태
+# 스케줄러 상태 (worker 프로세스 내부)
 _scheduler_thread: Optional[threading.Thread] = None
-_running = threading.Event()
+_stop_event = threading.Event()
 _running_jobs: set[int] = set()  # 현재 실행 중인 job_id
 _running_lock = threading.Lock()
 
-# 체크 간격 (초)
-_CHECK_INTERVAL = 60
+# heartbeat가 이 시간(초)보다 오래되면 worker가 응답하지 않는 것으로 판단
+_HEARTBEAT_TIMEOUT = 150
 
 
 def start():
     """
-    배치 스케줄러를 시작.
+    배치 스케줄러를 데몬 스레드로 시작.
 
-    별도 데몬 스레드로 실행되어 앱이 종료되면 자동으로 중지됩니다.
     이미 실행 중이면 아무 동작도 하지 않습니다.
     """
     global _scheduler_thread
 
-    if _running.is_set():
+    if is_running():
         logger.warning("Batch scheduler is already running")
         return
 
-    _running.set()
+    _stop_event.clear()
     _scheduler_thread = threading.Thread(
         target=_scheduler_loop,
         name="batch-scheduler",
         daemon=True,
     )
     _scheduler_thread.start()
-    logger.info("Batch scheduler started")
+    logger.info(f"Batch scheduler started (timezone: {get_timezone()})")
 
 
 def stop():
@@ -72,43 +64,89 @@ def stop():
     """
     global _scheduler_thread
 
-    if not _running.is_set():
+    if not is_running():
         return
 
-    _running.clear()
-    if _scheduler_thread and _scheduler_thread.is_alive():
-        _scheduler_thread.join(timeout=10)
+    _stop_event.set()
+    _scheduler_thread.join(timeout=10)
     _scheduler_thread = None
     logger.info("Batch scheduler stopped")
 
 
 def is_running() -> bool:
-    """스케줄러 실행 여부를 반환."""
-    return _running.is_set()
+    """이 프로세스에서 스케줄러 스레드가 실행 중인지 반환."""
+    return _scheduler_thread is not None and _scheduler_thread.is_alive()
+
+
+def get_timezone() -> tzinfo:
+    """cron 표현식을 해석할 시간대. 설정값이 잘못되면 UTC를 사용합니다."""
+    from config.settings import get_settings
+
+    name = get_settings().scheduler_timezone
+    try:
+        return ZoneInfo(name)
+    except Exception:
+        logger.error(f"Invalid SCHEDULER_TIMEZONE '{name}', falling back to UTC")
+        return timezone.utc
+
+
+def get_status() -> dict:
+    """
+    worker에서 동작하는 스케줄러의 상태를 DB에서 조회 (UI용).
+
+    Returns:
+        {"enabled": 사용 여부, "alive": worker의 heartbeat가 최근에 있었는지}
+    """
+    from db.connection import execute_query
+
+    try:
+        rows = execute_query(
+            """
+            SELECT enabled,
+                   COALESCE(heartbeat_at > NOW() - make_interval(secs => %s), FALSE) AS alive
+            FROM scheduler_state WHERE id = 1
+            """,
+            (_HEARTBEAT_TIMEOUT,),
+        )
+        if rows:
+            return {"enabled": rows[0]["enabled"], "alive": rows[0]["alive"]}
+    except Exception as e:
+        logger.error(f"Failed to read scheduler status: {e}")
+    return {"enabled": False, "alive": False}
+
+
+def set_enabled(enabled: bool):
+    """스케줄러 자동 실행을 켜거나 끔. worker는 다음 분부터 반영하며, 재시작 후에도 유지됩니다."""
+    from db.connection import execute_command
+
+    execute_command("UPDATE scheduler_state SET enabled = %s WHERE id = 1", (enabled,))
+    logger.info(f"Batch scheduler {'enabled' if enabled else 'disabled'}")
 
 
 def _scheduler_loop():
-    """
-    스케줄러 메인 루프.
-
-    매 _CHECK_INTERVAL초마다 활성 작업을 확인하고 실행 시각이 맞으면 실행합니다.
-    """
-    logger.info(f"Scheduler loop started (check interval: {_CHECK_INTERVAL}s)")
-
-    # 시작 후 첫 체크 전 대기 (DB 초기화 여유)
-    time.sleep(5)
-
-    while _running.is_set():
+    """스케줄러 메인 루프. 매분 정각에 활성 작업을 확인합니다."""
+    while not _stop_event.is_set():
         try:
-            _check_and_run_jobs()
+            if _beat():
+                _check_and_run_jobs()
         except Exception as e:
             logger.error(f"Scheduler check failed: {e}")
 
-        # _CHECK_INTERVAL 동안 1초 단위로 대기 (stop() 시 빠른 응답)
-        for _ in range(_CHECK_INTERVAL):
-            if not _running.is_set():
-                break
-            time.sleep(1)
+        # 고정 간격으로 쉬면 오차가 쌓여 특정 분을 건너뛸 수 있으므로 다음 정각까지 대기
+        now = datetime.now()
+        _stop_event.wait(60 - now.second - now.microsecond / 1_000_000 + 0.05)
+
+
+def _beat() -> bool:
+    """heartbeat를 갱신하고 스케줄러 사용 여부를 반환."""
+    from db.connection import get_cursor
+
+    with get_cursor() as cur:
+        cur.execute(
+            "UPDATE scheduler_state SET heartbeat_at = NOW() WHERE id = 1 RETURNING enabled"
+        )
+        row = cur.fetchone()
+    return bool(row and row[0])
 
 
 def _check_and_run_jobs():
@@ -127,7 +165,8 @@ def _check_and_run_jobs():
         logger.error(f"Failed to fetch active jobs: {e}")
         return
 
-    now = datetime.now()
+    tz = get_timezone()
+    now = datetime.now(tz)
 
     for job in jobs:
         job_id = job["id"]
@@ -139,17 +178,9 @@ def _check_and_run_jobs():
         if not _cron_matches(cron_expr, now):
             continue
 
-        # 같은 분에 이미 실행했는지 확인
-        if last_run:
-            # timezone-aware 비교를 위해 분 단위로 비교
-            if hasattr(last_run, 'replace'):
-                last_run_naive = last_run.replace(tzinfo=None) if last_run.tzinfo else last_run
-                if (last_run_naive.year == now.year and
-                    last_run_naive.month == now.month and
-                    last_run_naive.day == now.day and
-                    last_run_naive.hour == now.hour and
-                    last_run_naive.minute == now.minute):
-                    continue  # 이미 이 분에 실행됨
+        # 같은 분에 이미 실행했는지 확인 (last_run_at은 TIMESTAMPTZ)
+        if last_run and _same_minute(last_run.astimezone(tz), now):
+            continue
 
         # 동시 실행 방지
         with _running_lock:
@@ -167,6 +198,10 @@ def _check_and_run_jobs():
         )
         thread.start()
         logger.info(f"Scheduled job started: {job_name} (id={job_id})")
+
+
+def _same_minute(a: datetime, b: datetime) -> bool:
+    return a.replace(second=0, microsecond=0) == b.replace(second=0, microsecond=0)
 
 
 def _run_job_thread(job_id: int, job_name: str):
@@ -198,7 +233,7 @@ def _cron_matches(cron_expr: str, dt: datetime) -> bool:
 
     Args:
         cron_expr: cron 표현식 (예: "0 7 * * *")
-        dt: 비교할 datetime.
+        dt: 비교할 datetime (SCHEDULER_TIMEZONE 기준).
 
     Returns:
         현재 시각이 cron 표현식과 매칭되면 True.
@@ -215,12 +250,19 @@ def _cron_matches(cron_expr: str, dt: datetime) -> bool:
             _field_matches(hour, dt.hour, 0, 23) and
             _field_matches(day, dt.day, 1, 31) and
             _field_matches(month, dt.month, 1, 12) and
-            _field_matches(dow, dt.weekday(), 0, 6)
-            # Python weekday: 0=월요일, cron 표준: 0=일요일
-            # 여기서는 Python 기준으로 매칭 (0=월, 6=일)
+            _dow_matches(dow, dt)
         )
     except Exception:
         return False
+
+
+def _dow_matches(field: str, dt: datetime) -> bool:
+    """요일 필드 매칭. cron 표준에 따라 0과 7은 일요일, 1은 월요일입니다."""
+    value = dt.isoweekday() % 7  # isoweekday: 월=1 ... 일=7
+    if _field_matches(field, value, 0, 6):
+        return True
+    # "7", "5-7"처럼 일요일을 7로 쓴 경우 ("*/N"은 0 기준으로만 계산)
+    return value == 0 and not field.startswith("*/") and _field_matches(field, 7, 0, 7)
 
 
 def _field_matches(field: str, value: int, min_val: int, max_val: int) -> bool:

@@ -1,7 +1,7 @@
 """
 배치 작업 실행 엔진.
 
-개별 배치 작업의 SQL을 실행하고 결과를 batch_job_history에 기록합니다.
+개별 배치 작업(SQL 또는 jobs/tasks/의 작업)을 실행하고 결과를 batch_job_history에 기록합니다.
 스케줄러(scheduler.py)에서 호출되거나, manage_jobs.run_job()에서 수동 실행됩니다.
 
 실행 흐름:
@@ -22,6 +22,7 @@ import time
 from typing import Optional
 
 from db.connection import get_cursor, execute_command, execute_query
+from jobs.tasks import SQL_TYPE, run_task
 
 logger = logging.getLogger(__name__)
 
@@ -29,7 +30,7 @@ logger = logging.getLogger(__name__)
 _BATCH_TIMEOUT = 300  # 5분
 
 
-def execute_job(job_id: int) -> dict:
+def execute_job(job_id: int, force: bool = False) -> dict:
     """
     배치 작업을 실행하고 이력을 기록.
 
@@ -42,6 +43,7 @@ def execute_job(job_id: int) -> dict:
 
     Args:
         job_id: 실행할 작업 ID.
+        force: True면 비활성화된 작업도 실행 (수동 실행).
 
     Returns:
         {
@@ -55,7 +57,7 @@ def execute_job(job_id: int) -> dict:
     # 작업 정보 조회
     try:
         rows = execute_query(
-            "SELECT id, job_name, sql_text, is_active FROM batch_jobs WHERE id = %s",
+            "SELECT id, job_name, description, job_type, params, sql_text, is_active FROM batch_jobs WHERE id = %s",
             (job_id,),
         )
     except Exception as e:
@@ -68,7 +70,7 @@ def execute_job(job_id: int) -> dict:
     job_name = job["job_name"]
     sql_text = job["sql_text"]
 
-    if not job["is_active"]:
+    if not job["is_active"] and not force:
         logger.info(f"Skipping inactive job: {job_name} (id={job_id})")
         return {
             "success": False,
@@ -80,6 +82,9 @@ def execute_job(job_id: int) -> dict:
 
     # 이력 레코드 생성
     history_id = _create_history(job_id)
+
+    if job["job_type"] != SQL_TYPE:
+        return _execute_task(job, history_id)
 
     # SQL 실행
     start_time = time.time()
@@ -93,45 +98,62 @@ def execute_job(job_id: int) -> dict:
 
         elapsed = time.time() - start_time
 
-        # 성공 기록
-        _finish_history(history_id, "success", rows_affected, elapsed)
-        _update_job_status(job_id, "success")
-
-        message = f"배치 작업 '{job_name}' 완료: {rows_affected}행, {elapsed:.1f}초"
-        logger.info(message)
-
-        from notifications.dispatcher import emit_event
-        emit_event("job.completed", {"job": job_name, "job_id": job_id, "rows": rows_affected, "seconds": round(elapsed, 1)})
-
-        return {
-            "success": True,
-            "message": message,
-            "rows_affected": rows_affected,
-            "execution_time": elapsed,
-            "history_id": history_id,
-        }
+        return _succeed(job, history_id, rows_affected, elapsed)
 
     except Exception as e:
-        elapsed = time.time() - start_time
-        error_msg = str(e).strip()
+        return _fail(job, history_id, e, time.time() - start_time)
 
-        # 실패 기록
-        _finish_history(history_id, "failed", 0, elapsed, error_msg)
-        _update_job_status(job_id, "failed")
 
-        message = f"배치 작업 '{job_name}' 실패: {error_msg}"
-        logger.error(message)
+def _execute_task(job: dict, history_id: Optional[int]) -> dict:
+    """jobs/tasks/에 등록된 작업을 실행."""
+    start_time = time.time()
+    try:
+        rows = run_task(job["job_type"], job["job_name"], job["params"], job.get("description") or "")
+        return _succeed(job, history_id, rows, time.time() - start_time)
+    except Exception as e:
+        logger.debug("Task failed", exc_info=True)
+        return _fail(job, history_id, e, time.time() - start_time)
 
-        from notifications.dispatcher import emit_event
-        emit_event("job.failed", {"job": job_name, "job_id": job_id, "error": error_msg[:300], "seconds": round(elapsed, 1)})
 
-        return {
-            "success": False,
-            "message": message,
-            "rows_affected": 0,
-            "execution_time": elapsed,
-            "history_id": history_id,
-        }
+def _succeed(job: dict, history_id: Optional[int], rows_affected: int, elapsed: float) -> dict:
+    """성공을 기록하고 알림을 보냄."""
+    _finish_history(history_id, "success", rows_affected, elapsed)
+    _update_job_status(job["id"], "success")
+
+    message = f"배치 작업 '{job['job_name']}' 완료: {rows_affected}행, {elapsed:.1f}초"
+    logger.info(message)
+
+    from notifications.dispatcher import emit_event
+    emit_event("job.completed", {"job": job["job_name"], "job_id": job["id"], "rows": rows_affected, "seconds": round(elapsed, 1)})
+
+    return {
+        "success": True,
+        "message": message,
+        "rows_affected": rows_affected,
+        "execution_time": elapsed,
+        "history_id": history_id,
+    }
+
+
+def _fail(job: dict, history_id: Optional[int], error: Exception, elapsed: float) -> dict:
+    """실패를 기록하고 알림을 보냄."""
+    error_msg = str(error).strip() or type(error).__name__
+    _finish_history(history_id, "failed", 0, elapsed, error_msg)
+    _update_job_status(job["id"], "failed")
+
+    message = f"배치 작업 '{job['job_name']}' 실패: {error_msg}"
+    logger.error(message)
+
+    from notifications.dispatcher import emit_event
+    emit_event("job.failed", {"job": job["job_name"], "job_id": job["id"], "error": error_msg[:300], "seconds": round(elapsed, 1)})
+
+    return {
+        "success": False,
+        "message": message,
+        "rows_affected": 0,
+        "execution_time": elapsed,
+        "history_id": history_id,
+    }
 
 
 def _create_history(job_id: int) -> Optional[int]:

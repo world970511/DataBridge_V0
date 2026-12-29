@@ -13,6 +13,7 @@ watcher/classifier.py의 파일 분류 로직과 watcher/file_watcher.py의
 """
 
 import time
+from unittest.mock import patch
 
 import pytest
 
@@ -170,6 +171,64 @@ class TestFileEventHandler:
 
         assert handler._should_process("/data/a.csv") is True
         assert handler._should_process("/data/b.csv") is True
+
+
+@pytest.mark.unit
+class TestDeleteHandling:
+    """삭제 이벤트 — 바꿔치기 저장과 실제 삭제를 구분합니다."""
+
+    def _run(self, path, recreate_after=None):
+        """삭제 이벤트를 보낸 뒤 cleanup_file 호출 횟수를 반환."""
+        from watchdog.events import FileDeletedEvent
+        from watcher.file_watcher import FileEventHandler
+
+        with patch("watcher.cleanup.cleanup_file") as cleanup:
+            FileEventHandler(delete_grace_seconds=0.2).on_deleted(FileDeletedEvent(str(path)))
+            immediate = cleanup.call_count
+            if recreate_after is not None:
+                time.sleep(recreate_after)
+                path.write_text("a,b\n1,2\n")
+            time.sleep(0.4)
+            return immediate, cleanup.call_count
+
+    def test_replaced_file_is_not_cleaned_up(self, tmp_path):
+        path = tmp_path / "sales.csv"
+        path.write_text("a,b\n1,2\n")
+        assert self._run(path) == (0, 0)
+
+    def test_file_missing_for_a_moment_is_not_cleaned_up(self, tmp_path):
+        assert self._run(tmp_path / "sales.xlsx", recreate_after=0.05) == (0, 0)
+
+    def test_deleted_table_file_is_cleaned_up_after_grace(self, tmp_path):
+        assert self._run(tmp_path / "sales.csv") == (0, 1)
+
+    def test_earlier_save_does_not_shorten_grace(self, tmp_path):
+        """연속으로 저장해도 유예 시간은 마지막 삭제 이벤트부터 계산합니다."""
+        from watchdog.events import FileCreatedEvent, FileDeletedEvent
+        from watcher.file_watcher import FileEventHandler
+
+        path = tmp_path / "sales.csv"
+        path.write_text("a,b\n1,2\n")
+        handler = FileEventHandler(delete_grace_seconds=0.3)
+        with patch("watcher.cleanup.cleanup_file") as cleanup, \
+             patch("watcher.file_watcher.classify_file"):
+            handler.on_deleted(FileDeletedEvent(str(path)))
+            handler.on_created(FileCreatedEvent(str(path)))
+            time.sleep(0.2)
+            path.unlink()
+            handler.on_deleted(FileDeletedEvent(str(path)))
+            time.sleep(0.2)
+            assert not cleanup.called
+            time.sleep(0.3)
+            assert cleanup.call_count == 1
+
+    def test_deleted_document_is_cleaned_up_immediately(self, tmp_path):
+        assert self._run(tmp_path / "report.pdf") == (1, 1)
+
+    def test_replaced_document_is_not_cleaned_up(self, tmp_path):
+        path = tmp_path / "report.txt"
+        path.write_text("x")
+        assert self._run(path) == (0, 0)
 
 
 @pytest.mark.integration

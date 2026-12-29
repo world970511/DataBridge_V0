@@ -172,7 +172,12 @@ CREATE TABLE IF NOT EXISTS batch_jobs (
     id              SERIAL PRIMARY KEY,
     job_name        VARCHAR(255) NOT NULL UNIQUE,
     description     TEXT,
+    job_type        VARCHAR(50) NOT NULL DEFAULT 'sql',
+    -- sql 또는 jobs/tasks/에 등록된 작업 이름 (예: web_fetch)
+    params          JSONB NOT NULL DEFAULT '{}',
+    -- sql 이외 작업의 설정값
     sql_text        TEXT NOT NULL,
+    -- job_type이 sql이 아니면 빈 문자열
     cron_expr       VARCHAR(100) NOT NULL,
     -- cron 표현식: "0 7 * * *" = 매일 07:00
     is_active       BOOLEAN DEFAULT TRUE,
@@ -205,7 +210,7 @@ CREATE INDEX IF NOT EXISTS idx_job_history_started ON batch_job_history(started_
 CREATE TABLE IF NOT EXISTS approval_requests (
     id              SERIAL PRIMARY KEY,
     request_type    VARCHAR(50) NOT NULL,
-    -- sql_needs_approval, create_mart, create_batch, delete_batch
+    -- sql_needs_approval, delete_resource, create_job
     title           VARCHAR(500),
     sql_text        TEXT NOT NULL,
     sql_category    VARCHAR(30),
@@ -311,6 +316,9 @@ CREATE INDEX IF NOT EXISTS idx_noti_log_event ON notification_log(event_type);
 -- 기존 배포 마이그레이션 (알림 시스템):
 -- CREATE TABLE IF NOT EXISTS notification_subscriptions ( ... );  -- 위 DDL 참조
 -- CREATE TABLE IF NOT EXISTS notification_log ( ... );            -- 위 DDL 참조
+
+-- 파일 적재 상태(file_load_state)와 스케줄러 상태(scheduler_state)는
+-- 기존 배포에도 적용되도록 db/runtime_schema.py가 앱 기동 시 생성합니다.
 
 -- 초기 설정값 삽입 (ON CONFLICT로 중복 방지)
 INSERT INTO llm_settings (setting_key, setting_value, description) VALUES

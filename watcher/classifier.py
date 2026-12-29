@@ -145,18 +145,27 @@ def _route_to_db_loader(file_path: str, file_type: str):
     """
     정형 데이터(CSV/Excel) 파일을 스마트 분류 후 적절한 로더로 라우팅.
 
+    0) 이미 적재한 내용과 같은 파일이면 건너뜀 (DB에서 수정한 데이터 보존)
     1) 파일에서 DataFrame을 읽어 content_analyzer로 내용 분석
     2) 카테고리가 "document" 또는 "reference"이면 문서 파이프라인으로 전환
     3) "statistics" 또는 "log"이면 기존 DB 로더로 전달 (data_category 포함)
     4) 분석 실패 시 기본 동작(DB 적재)으로 폴백
     """
+    from watcher.file_state import clear_state, compute_hash, is_already_loaded
+
+    # 해시는 읽기 전에 계산 — 적재 중 파일이 바뀌면 다음 이벤트에서 다시 적재되도록
+    content_hash = compute_hash(file_path)
+    if is_already_loaded(file_path, content_hash):
+        logger.info(f"File content unchanged, keeping existing table: {file_path}")
+        return
+
     # DataFrame 읽기 (분석용, 최대 100행)
     df = _read_dataframe_for_analysis(file_path, file_type)
 
     if df is None or df.empty:
         # 분석 불가 시 기본 동작 (DB 적재)
         logger.debug(f"Cannot analyze content, falling back to DB: {file_path}")
-        _load_to_db_directly(file_path, file_type)
+        _load_to_db_directly(file_path, file_type, content_hash=content_hash)
         return
 
     try:
@@ -177,20 +186,22 @@ def _route_to_db_loader(file_path: str, file_type: str):
                 f"Smart routing: {file_path} → register_for_search "
                 f"(was load_to_db, category={analysis.data_category})"
             )
+            clear_state(file_path)
             _route_spreadsheet_as_document(
                 file_path, file_type, df, analysis.data_category
             )
         else:
             # 통계형 데이터 → 기존 DB 적재 (data_category 전달)
             _load_to_db_directly(
-                file_path, file_type, data_category=analysis.data_category
+                file_path, file_type, data_category=analysis.data_category,
+                content_hash=content_hash,
             )
 
     except Exception as e:
         logger.warning(
             f"Smart classification failed, falling back to DB: {file_path} ({e})"
         )
-        _load_to_db_directly(file_path, file_type)
+        _load_to_db_directly(file_path, file_type, content_hash=content_hash)
 
 
 def _read_dataframe_for_analysis(
@@ -247,24 +258,34 @@ def _read_dataframe_for_analysis(
 
 
 def _load_to_db_directly(
-    file_path: str, file_type: str, data_category: str = "statistics"
+    file_path: str, file_type: str, data_category: str = "statistics",
+    content_hash: Optional[str] = None,
 ):
     """
     기존 DB 로더를 호출하여 파일을 PostgreSQL에 적재.
+
+    적재에 성공하면 content_hash를 기록하여 같은 내용이 다시 적재되지 않도록 합니다.
 
     Args:
         file_path: 파일 경로.
         file_type: 파일 유형 ('csv' 또는 'excel').
         data_category: content_analyzer가 결정한 카테고리 (기본 "statistics").
+        content_hash: 적재 전에 계산한 파일 해시. None이면 기록하지 않습니다.
     """
+    tables: list[str] = []
     if file_type == "csv":
         from watcher.loader.csv_loader import load_csv
-        load_csv(file_path, data_category=data_category)
+        table = load_csv(file_path, data_category=data_category)
+        tables = [table] if table else []
     elif file_type == "excel":
         from watcher.loader.excel_loader import load_excel
-        load_excel(file_path, data_category=data_category)
+        tables = load_excel(file_path, data_category=data_category)
     else:
         logger.warning(f"No DB loader for type: {file_type}")
+
+    if tables:
+        from watcher.file_state import mark_loaded
+        mark_loaded(file_path, content_hash, tables)
 
 
 def _route_spreadsheet_as_document(

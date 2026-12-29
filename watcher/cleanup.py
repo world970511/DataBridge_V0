@@ -30,6 +30,10 @@ def cleanup_file(file_path: str, action: str):
         file_path: 삭제된 파일의 경로.
         action: classifier가 결정한 액션 ('load_to_db' 또는 'register_for_search').
     """
+    # CSV 구조의 txt처럼 문서 액션이지만 테이블로 적재된 파일도 있으므로 항상 제거
+    from watcher.file_state import clear_state
+    clear_state(file_path)
+
     if action == "load_to_db":
         _cleanup_structured_data(file_path)
     elif action == "register_for_search":

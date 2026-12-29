@@ -21,6 +21,8 @@ from pathlib import Path
 
 import streamlit as st
 
+from approval.job_request import REQUEST_TYPE
+from ui.job_form import render_job_request
 from approval.approval_manager import (
     list_pending,
     list_user_requests,
@@ -79,6 +81,10 @@ def _render_admin_approval_view():
 
 def _render_sql_request(req: dict):
     """SQL 승인 요청을 관리자에게 표시."""
+    if req.get("request_type") == REQUEST_TYPE:
+        render_job_request(req)
+        return
+
     # 요청 헤더
     col1, col2, col3 = st.columns([3, 1, 1])
     with col1:

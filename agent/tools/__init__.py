@@ -12,4 +12,5 @@ rag.embedder)을 래핑하여 에이전트에 최적화된 인터페이스를 �
     - search_images: 이미지 검색 (DINOv2 임베딩)
     - create_mart: 데이터 마트 빌더 (CREATE TABLE AS SELECT)
     - manage_jobs: 배치 작업 관리 (CRUD + 수동 실행)
+    - draft_job: 채팅 예약 요청을 승인 대기 초안으로 변환
 """

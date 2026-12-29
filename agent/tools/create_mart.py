@@ -73,6 +73,88 @@ _MART_TABLE_RE = re.compile(
 )
 
 
+class MartSqlError(ValueError):
+    """마트 SQL을 만들지 못했거나 검증에 실패한 경우."""
+
+    def __init__(self, message: str, sql: Optional[str] = None):
+        super().__init__(message)
+        self.sql = sql
+
+
+def generate_mart_sql(
+    question: str,
+    user_id: str = "system",
+    mart_name: Optional[str] = None,
+) -> tuple[str, str]:
+    """
+    자연어 요청으로 마트 SQL을 만들고 검증. 실행하지 않습니다.
+
+    Returns: (CREATE TABLE ... AS SELECT 문, 마트 이름).
+    Raises: MartSqlError.
+    """
+    settings = get_settings()
+    prefix = settings.agent.mart_prefix
+
+    # 1. 스키마 로드
+    schema = get_all_tables_summary()
+    if schema == "No tables registered.":
+        raise MartSqlError("등록된 테이블이 없습니다. 먼저 데이터를 업로드해 주세요.")
+
+    # 2. LLM으로 SQL 생성
+    system_prompt = _MART_SYSTEM_PROMPT.format(prefix=prefix, schema=schema)
+
+    user_prompt = f"Create a data mart based on this request:\n\n{question}"
+    if mart_name:
+        user_prompt += f"\n\nUse this exact mart table name: {mart_name}"
+
+    llm_response = generate(
+        prompt=user_prompt,
+        system=system_prompt,
+        purpose="agent",
+        temperature=0.1,
+    )
+
+    if not llm_response:
+        raise MartSqlError("LLM 서버에 연결할 수 없습니다.")
+
+    # 3. SQL 추출 및 검증
+    sql = _extract_mart_sql(llm_response)
+    if not sql:
+        log_action(
+            action_type="mart_sql_generate",
+            query_text=question,
+            result_summary=f"SQL 추출 실패. LLM 응답: {llm_response[:300]}",
+            status="failed",
+            user_id=user_id,
+        )
+        raise MartSqlError("마트 생성 SQL을 생성하지 못했습니다. 요청을 더 구체적으로 작성해 주세요.")
+
+    # 테이블명 추출
+    extracted_name = _extract_mart_name(sql)
+    if not extracted_name:
+        raise MartSqlError("마트 테이블명을 추출할 수 없습니다.", sql)
+
+    # mart_ 접두어 확인
+    if not extracted_name.lower().startswith(prefix.lower()):
+        raise MartSqlError(f"마트 테이블명은 '{prefix}'로 시작해야 합니다. 생성된 이름: {extracted_name}", sql)
+
+    # SQL 유형 검증 (CREATE TABLE ... AS SELECT만 허용)
+    validation_error = _validate_mart_sql(sql)
+    if validation_error:
+        raise MartSqlError(validation_error, sql)
+
+    log_action(
+        action_type="mart_sql_generate",
+        query_text=question,
+        sql_generated=sql,
+        status="success",
+        user_id=user_id,
+        metadata={"mart_name": extracted_name},
+    )
+
+    return sql, extracted_name
+
+
 def create_mart(
     question: str,
     user_id: str = "system",
@@ -106,86 +188,17 @@ def create_mart(
             "agent": "mart_builder",
         }
     """
-    settings = get_settings()
-    prefix = settings.agent.mart_prefix
-
     log_action(
         action_type="mart_create_request",
         query_text=question,
         user_id=user_id,
     )
 
-    # 1. 스키마 로드
-    schema = get_all_tables_summary()
-    if schema == "No tables registered.":
-        return _mart_error(
-            "등록된 테이블이 없습니다. 먼저 데이터를 업로드해 주세요.",
-            question, user_id,
-        )
-
-    # 2. LLM으로 SQL 생성
-    system_prompt = _MART_SYSTEM_PROMPT.format(prefix=prefix, schema=schema)
-
-    user_prompt = f"Create a data mart based on this request:\n\n{question}"
-    if mart_name:
-        user_prompt += f"\n\nUse this exact mart table name: {mart_name}"
-
-    llm_response = generate(
-        prompt=user_prompt,
-        system=system_prompt,
-        purpose="agent",
-        temperature=0.1,
-    )
-
-    if not llm_response:
-        return _mart_error(
-            "LLM 서버에 연결할 수 없습니다.",
-            question, user_id,
-        )
-
-    # 3. SQL 추출 및 검증
-    sql = _extract_mart_sql(llm_response)
-    if not sql:
-        log_action(
-            action_type="mart_sql_generate",
-            query_text=question,
-            result_summary=f"SQL 추출 실패. LLM 응답: {llm_response[:300]}",
-            status="failed",
-            user_id=user_id,
-        )
-        return _mart_error(
-            "마트 생성 SQL을 생성하지 못했습니다. 요청을 더 구체적으로 작성해 주세요.",
-            question, user_id,
-        )
-
-    # 테이블명 추출
-    extracted_name = _extract_mart_name(sql)
-    if not extracted_name:
-        return _mart_error(
-            "마트 테이블명을 추출할 수 없습니다.",
-            question, user_id, sql=sql,
-        )
-
-    # mart_ 접두어 확인
-    if not extracted_name.lower().startswith(prefix.lower()):
-        return _mart_error(
-            f"마트 테이블명은 '{prefix}'로 시작해야 합니다. 생성된 이름: {extracted_name}",
-            question, user_id, sql=sql,
-        )
-
-    # SQL 유형 검증 (CREATE TABLE ... AS SELECT만 허용)
-    validation_error = _validate_mart_sql(sql)
-    if validation_error:
-        return _mart_error(validation_error, question, user_id, sql=sql)
-
-    log_action(
-        action_type="mart_sql_generate",
-        query_text=question,
-        sql_generated=sql,
-        status="success",
-        user_id=user_id,
-        metadata={"mart_name": extracted_name},
-    )
+    # 1~3. 스키마 로드, SQL 생성, 검증
+    try:
+        sql, extracted_name = generate_mart_sql(question, user_id, mart_name)
+    except MartSqlError as e:
+        return _mart_error(str(e), question, user_id, sql=e.sql)
 
     # 4. SQL 실행 — 외부 테이블이면 외부 DB에서 SELECT 후 내부에 마트 생성
     exec_result = _execute_mart_sql(sql, extracted_name)
@@ -360,7 +373,8 @@ def _validate_mart_sql(sql: str) -> str:
     금지:
     - 주석
     - 다중 문장
-    - DROP, DELETE, TRUNCATE, ALTER, GRANT 등
+    - UPDATE, DROP, DELETE, TRUNCATE, ALTER, GRANT 등
+      (WITH 절 안의 UPDATE가 승인 없이 원본을 수정하는 것도 차단)
     - AS SELECT가 없는 CREATE TABLE (직접 테이블 정의)
     """
     cleaned = sql.strip()
@@ -383,7 +397,7 @@ def _validate_mart_sql(sql: str) -> str:
 
     # 위험 키워드 차단
     forbidden = re.compile(
-        r"\b(DROP|DELETE|TRUNCATE|ALTER|GRANT|REVOKE|EXECUTE|EXEC|COPY|LOAD)\b",
+        r"\b(UPDATE|DROP|DELETE|TRUNCATE|ALTER|GRANT|REVOKE|EXECUTE|EXEC|COPY|LOAD)\b",
         re.IGNORECASE,
     )
     match = forbidden.search(sql_body)

@@ -24,6 +24,7 @@ import streamlit as st
 
 from auth.user_manager import create_user, list_users, delete_user
 from auth.session import is_admin
+from ui.job_form import render_task_params, render_task_preview
 
 logger = logging.getLogger(__name__)
 
@@ -301,30 +302,40 @@ def _render_audit_tab():
 def _render_jobs_tab():
     """배치 작업 관리 탭."""
     from agent.tools.manage_jobs import (
-        list_jobs, create_job, toggle_job, delete_job, run_job,
+        check_job, list_jobs, create_job, toggle_job, delete_job, run_job,
         get_job_history, get_recent_history,
     )
-    from jobs.scheduler import is_running as scheduler_is_running, start as scheduler_start, stop as scheduler_stop
+    from jobs.scheduler import get_status, get_timezone, set_enabled
+    from jobs.tasks import SQL_TYPE, list_tasks, load_errors
     from auth.session import get_current_user
 
     st.caption("배치 작업의 등록·실행·이력을 관리합니다.")
 
-    # ── 스케줄러 상태 ──
+    # ── 스케줄러 상태 (worker 프로세스에서 실행되므로 DB로 조회·제어) ──
+    scheduler = get_status()
+    tz = get_timezone()
+
+    def local_time(value) -> str:
+        return value.astimezone(tz).strftime("%Y-%m-%d %H:%M:%S") if value else "—"
+
     with st.container(border=True):
         col_status, col_action = st.columns([3, 1])
         with col_status:
-            if scheduler_is_running():
-                st.success("🟢 스케줄러 실행 중 — 활성 작업이 cron 일정에 따라 자동 실행됩니다.")
-            else:
+            if not scheduler["enabled"]:
                 st.warning("🔴 스케줄러 중지됨 — 수동 실행만 가능합니다.")
+            elif scheduler["alive"]:
+                st.success(f"🟢 스케줄러 실행 중 — 활성 작업이 cron 일정에 따라 자동 실행됩니다. (시간대: {tz})")
+            else:
+                st.error("⚠️ worker가 응답하지 않습니다 — 예약 작업과 파일 감시가 동작하지 않습니다. "
+                         "`docker compose logs worker`를 확인하세요.")
         with col_action:
-            if scheduler_is_running():
+            if scheduler["enabled"]:
                 if st.button("⏹ 스케줄러 중지", use_container_width=True):
-                    scheduler_stop()
+                    set_enabled(False)
                     st.rerun()
             else:
                 if st.button("▶️ 스케줄러 시작", use_container_width=True):
-                    scheduler_start()
+                    set_enabled(True)
                     st.rerun()
 
     st.markdown("---")
@@ -334,17 +345,43 @@ def _render_jobs_tab():
 
     with col_add:
         st.markdown("### ➕ 작업 등록")
-        with st.form("add_job_form", clear_on_submit=True):
-            job_name = st.text_input("작업명", placeholder="예: daily_sales_refresh")
-            job_desc = st.text_input("설명", placeholder="예: 일별 매출 마트 갱신")
-            job_sql = st.text_area("SQL", height=120, placeholder="CREATE TABLE mart_... AS SELECT ...")
+        for module, error in load_errors().items():
+            st.warning(f"작업 파일을 읽지 못했습니다: {module} ({error})")
+        tasks = {t.name: t for t in list_tasks()}
+        job_type = st.selectbox(
+            "작업 종류", [SQL_TYPE, *tasks],
+            format_func=lambda name: "SQL 실행" if name == SQL_TYPE else tasks[name].label,
+        )
+        # 미리보기 때는 입력을 유지하고, 등록을 마치면 키를 바꿔 폼을 비움
+        key_suffix = f"{job_type}_{st.session_state.get('job_form_version', 0)}"
+        job_sql, job_params, previewed = "", {}, False
+        with st.form(f"add_job_form_{key_suffix}"):
+            job_name = st.text_input("작업명", placeholder="예: daily_sales_refresh", key=f"job_name_{key_suffix}")
+            job_desc = st.text_input("설명", placeholder="예: 일별 매출 마트 갱신", key=f"job_desc_{key_suffix}")
+            if job_type == SQL_TYPE:
+                job_sql = st.text_area("SQL", height=120, placeholder="CREATE TABLE mart_... AS SELECT ...")
+            else:
+                job_params = render_task_params(tasks[job_type], key_suffix)
             job_cron = st.text_input("Cron 표현식", placeholder="0 7 * * *")
-            st.caption("분 시 일 월 요일 (예: `0 7 * * *` = 매일 07:00)")
+            st.caption(
+                f"분 시 일 월 요일 — 시간대 {tz}  \n"
+                "`0 7 * * *` = 매일 07:00, `0 9 * * 1` = 매주 월요일 09:00 (요일: 0·7=일, 1=월 … 6=토)"
+            )
+            if job_type != SQL_TYPE and tasks[job_type].preview:
+                previewed = st.form_submit_button("👀 미리보기", use_container_width=True)
             submitted = st.form_submit_button("등록", use_container_width=True)
 
+        if previewed:
+            render_task_preview(tasks[job_type], job_params)
+
         if submitted:
-            if not job_name or not job_sql or not job_cron:
-                st.error("작업명, SQL, Cron은 필수입니다.")
+            problem = None
+            try:
+                check_job(job_name, job_cron, job_type, job_sql, job_params)
+            except ValueError as e:
+                problem = str(e)
+            if problem:
+                st.error(problem)
             else:
                 user = get_current_user()
                 username = user.get("username", "admin") if user else "admin"
@@ -354,12 +391,14 @@ def _render_jobs_tab():
                     sql_text=job_sql,
                     cron_expr=job_cron.strip(),
                     created_by=username,
+                    job_type=job_type,
+                    params=job_params,
                 )
                 if new_id:
-                    st.success(f"작업 등록 완료 (ID: {new_id})")
+                    st.session_state["job_form_version"] = st.session_state.get("job_form_version", 0) + 1
                     st.rerun()
                 else:
-                    st.error("작업 등록 실패 — 중복된 이름이거나 Cron 형식이 잘못되었습니다.")
+                    st.error("작업 등록에 실패했습니다. 로그를 확인해 주세요.")
 
     with col_list:
         st.markdown("### 등록된 작업")
@@ -375,7 +414,7 @@ def _render_jobs_tab():
                 active = job["is_active"]
                 status_icon = "🟢" if active else "⏸️"
                 last_status = job.get("last_status") or "—"
-                last_run = str(job.get("last_run_at") or "—")[:19]
+                last_run = local_time(job.get("last_run_at"))
 
                 with st.expander(
                     f"{status_icon} **{job['job_name']}** | "
@@ -384,10 +423,15 @@ def _render_jobs_tab():
                 ):
                     # 작업 상세
                     st.markdown(f"**설명:** {job.get('description') or '—'}")
-                    st.code(job["sql_text"], language="sql")
+                    if job["job_type"] == SQL_TYPE:
+                        st.code(job["sql_text"], language="sql")
+                    else:
+                        task_info = tasks.get(job["job_type"])
+                        st.markdown(f"**작업 종류:** {task_info.label if task_info else job['job_type'] + ' (파일 없음)'}")
+                        st.json(job["params"])
                     st.caption(
                         f"생성자: {job.get('created_by', '—')} | "
-                        f"생성일: {str(job.get('created_at', ''))[:19]}"
+                        f"생성일: {local_time(job.get('created_at'))}"
                     )
 
                     # 액션 버튼
@@ -431,7 +475,7 @@ def _render_jobs_tab():
                             for h in history:
                                 h_status = h.get("status", "")
                                 h_icon = "✅" if h_status == "success" else "❌" if h_status == "failed" else "⏳"
-                                h_time = str(h.get("started_at", ""))[:19]
+                                h_time = local_time(h.get("started_at"))
                                 h_elapsed = h.get("execution_time")
                                 h_elapsed_str = f"{h_elapsed:.1f}초" if h_elapsed else "—"
                                 h_rows = h.get("rows_affected", 0)
@@ -457,6 +501,8 @@ def _render_jobs_tab():
         existing_cols = [c for c in display_cols if c in df.columns]
         if existing_cols:
             df_display = df[existing_cols].copy()
+            if "started_at" in df_display.columns:
+                df_display["started_at"] = df_display["started_at"].map(local_time)
             col_rename = {
                 "job_name": "작업명",
                 "status": "상태",

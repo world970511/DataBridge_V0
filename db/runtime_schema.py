@@ -1,0 +1,42 @@
+"""
+기존 배포에도 필요한 테이블을 기동 시 자동 생성하는 모듈.
+
+db/init.sql은 PostgreSQL 볼륨이 비어 있을 때만 실행되므로, 이미 운영 중인 배포에
+새로 추가된 테이블과 컬럼은 이 모듈이 만듭니다.
+"""
+
+import logging
+
+from db.connection import get_cursor
+
+logger = logging.getLogger(__name__)
+
+# UI와 worker가 동시에 기동해도 DDL이 겹치지 않도록 하는 advisory lock 키 (임의의 고정값)
+_LOCK_KEY = 720511
+
+_DDL = """
+CREATE TABLE IF NOT EXISTS file_load_state (
+    file_path    TEXT PRIMARY KEY,
+    content_hash CHAR(64) NOT NULL,
+    table_names  TEXT[] NOT NULL,
+    loaded_at    TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS scheduler_state (
+    id           INTEGER PRIMARY KEY CHECK (id = 1),
+    enabled      BOOLEAN NOT NULL DEFAULT TRUE,
+    heartbeat_at TIMESTAMPTZ
+);
+INSERT INTO scheduler_state (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
+
+ALTER TABLE batch_jobs ADD COLUMN IF NOT EXISTS job_type VARCHAR(50) NOT NULL DEFAULT 'sql';
+ALTER TABLE batch_jobs ADD COLUMN IF NOT EXISTS params JSONB NOT NULL DEFAULT '{}';
+"""
+
+
+def ensure_runtime_schema():
+    """누락된 테이블을 생성. 여러 번 호출하거나 여러 프로세스가 동시에 호출해도 안전합니다."""
+    with get_cursor() as cur:
+        cur.execute("SELECT pg_advisory_xact_lock(%s)", (_LOCK_KEY,))
+        cur.execute(_DDL)
+    logger.info("Runtime schema ensured")

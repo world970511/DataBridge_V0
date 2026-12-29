@@ -1,3 +1,50 @@
+# UI(app)와 상주 작업(worker)이 공유하는 설정
+x-databridge: &databridge
+  build:
+    context: .
+    dockerfile: Dockerfile
+  restart: unless-stopped
+  depends_on:
+    postgres:
+      condition: service_healthy
+    chromadb:
+      condition: service_healthy
+  env_file:
+    - .env
+  environment:
+    POSTGRES_HOST: postgres
+    POSTGRES_PORT: 5432
+    POSTGRES_DB: ${POSTGRES_DB:-databridge}
+    POSTGRES_USER: ${POSTGRES_USER:-admin}
+    POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-admin1234}
+    CHROMA_HOST: chromadb
+    CHROMA_PORT: 8000
+    # host.docker.internal: Docker Desktop(Win/Mac)에서 호스트 접근
+    # Linux Docker Engine: 아래 extra_hosts 설정 필요
+    OLLAMA_HOST: http://host.docker.internal:${OLLAMA_PORT:-11434}
+    LLM_MODEL: ${LLM_MODEL:-gemma2:2b}
+    LLM_TIMEOUT: ${LLM_TIMEOUT:-300}
+    ADMIN_PASSWORD: ${ADMIN_PASSWORD:-admin1234}
+    SECRET_KEY: ${SECRET_KEY:-databridge-secret-key-change-me}
+    EXTERNAL_DB_ENABLED: ${EXTERNAL_DB_ENABLED:-false}
+    EXTERNAL_DB_NAME_ALIAS: ${EXTERNAL_DB_NAME_ALIAS:-erp}
+    EXTERNAL_DB_HOST: external-postgres
+    EXTERNAL_DB_PORT: 5432
+    EXTERNAL_DB_NAME: company_erp
+    EXTERNAL_DB_USER: readonly
+    EXTERNAL_DB_PASSWORD: readonly1234
+  volumes:
+    - ${WATCH_DIR_HOST:-./sample_data}:/data
+    - app_logs:/app/logs
+    - app_thumbnails:/app/thumbnails
+    - torch_cache:/root/.cache/torch
+  # ============================================================
+  # Linux Docker Engine 사용 시 아래 주석 해제
+  # (Docker Desktop은 host.docker.internal 기본 지원)
+  # ============================================================
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+
 services:
   postgres:
     image: postgres:16-alpine
@@ -58,58 +105,21 @@ services:
       retries: 5
 
   app:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    <<: *databridge
     container_name: databridge-app
-    restart: unless-stopped
-    depends_on:
-      postgres:
-        condition: service_healthy
-      chromadb:
-        condition: service_healthy
-    env_file:
-      - .env
-    environment:
-      POSTGRES_HOST: postgres
-      POSTGRES_PORT: 5432
-      POSTGRES_DB: ${POSTGRES_DB:-databridge}
-      POSTGRES_USER: ${POSTGRES_USER:-admin}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-admin1234}
-      CHROMA_HOST: chromadb
-      CHROMA_PORT: 8000
-      # host.docker.internal: Docker Desktop(Win/Mac)에서 호스트 접근
-      # Linux Docker Engine: 아래 extra_hosts 설정 필요
-      OLLAMA_HOST: http://host.docker.internal:${OLLAMA_PORT:-11434}
-      LLM_MODEL: ${LLM_MODEL:-gemma2:2b}
-      LLM_TIMEOUT: ${LLM_TIMEOUT:-300}
-      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-admin1234}
-      SECRET_KEY: ${SECRET_KEY:-databridge-secret-key-change-me}
-      EXTERNAL_DB_ENABLED: ${EXTERNAL_DB_ENABLED:-false}
-      EXTERNAL_DB_NAME_ALIAS: ${EXTERNAL_DB_NAME_ALIAS:-erp}
-      EXTERNAL_DB_HOST: external-postgres
-      EXTERNAL_DB_PORT: 5432
-      EXTERNAL_DB_NAME: company_erp
-      EXTERNAL_DB_USER: readonly
-      EXTERNAL_DB_PASSWORD: readonly1234
     ports:
       - "${APP_PORT:-8501}:8501"
-    volumes:
-      - ${WATCH_DIR_HOST:-./sample_data}:/data
-      - app_logs:/app/logs
-      - app_thumbnails:/app/thumbnails
-      - torch_cache:/root/.cache/torch
-    # ============================================================
-    # Linux Docker Engine 사용 시 아래 주석 해제
-    # (Docker Desktop은 host.docker.internal 기본 지원)
-    # ============================================================
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8501/_stcore/health"]
       interval: 15s
       timeout: 10s
       retries: 3
+
+  # 파일 감시 + 배치 스케줄러. 브라우저 접속 여부와 무관하게 동작합니다.
+  worker:
+    <<: *databridge
+    container_name: databridge-worker
+    command: ["python", "-m", "app.main"]
 
 volumes:
   postgres_data:

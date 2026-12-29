@@ -43,7 +43,7 @@ class TestClassifySql:
         category, reason = classify_sql(sql)
         assert category == SqlCategory.SAFE
 
-    # --- AUTO_ALLOWED (CREATE, INSERT, UPDATE) ---
+    # --- AUTO_ALLOWED (CREATE, INSERT) ---
 
     def test_auto_create_table(self):
         """CREATE TABLE은 AUTO_ALLOWED로 분류됩니다."""
@@ -55,12 +55,24 @@ class TestClassifySql:
         category, reason = classify_sql("INSERT INTO sales (name, amount) VALUES ('test', 100)")
         assert category == SqlCategory.AUTO_ALLOWED
 
-    def test_auto_update(self):
-        """UPDATE는 AUTO_ALLOWED로 분류됩니다."""
-        category, reason = classify_sql("UPDATE sales SET amount = 200 WHERE id = 1")
+    def test_auto_insert_updated_at_column(self):
+        """updated_at 같은 컬럼명은 UPDATE 문으로 오인되지 않습니다."""
+        category, reason = classify_sql("INSERT INTO sales (id, updated_at) VALUES (1, NOW())")
         assert category == SqlCategory.AUTO_ALLOWED
 
-    # --- NEEDS_APPROVAL (DROP, DELETE, TRUNCATE, ALTER) ---
+    # --- NEEDS_APPROVAL (UPDATE, DROP, DELETE, TRUNCATE, ALTER) ---
+
+    @pytest.mark.parametrize("sql", [
+        "UPDATE sales SET amount = 200 WHERE id = 1",
+        "update sales set amount = 0",
+        "WITH t AS (SELECT 1 AS id) UPDATE sales SET amount = 0 FROM t WHERE sales.id = t.id",
+        "INSERT INTO sales (id, amount) VALUES (1, 0) ON CONFLICT (id) DO UPDATE SET amount = 0",
+    ])
+    def test_needs_approval_update(self, sql):
+        """기존 행을 수정하는 SQL은 형태와 관계없이 NEEDS_APPROVAL로 분류됩니다."""
+        category, reason = classify_sql(sql)
+        assert category == SqlCategory.NEEDS_APPROVAL
+        assert "UPDATE" in reason
 
     def test_needs_approval_drop(self):
         """DROP TABLE은 NEEDS_APPROVAL로 분류됩니다."""

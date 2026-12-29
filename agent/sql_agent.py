@@ -10,8 +10,8 @@ SQL 에이전트 모듈 — 자연어 질의를 SQL로 변환하여 실행하고
 4. **SQL 4단계 분류**: classify_sql()로 SAFE/AUTO_ALLOWED/NEEDS_APPROVAL/FORBIDDEN 분류
 5. **분류별 처리**:
    - SAFE (SELECT): 즉시 실행
-   - AUTO_ALLOWED (CREATE/INSERT/UPDATE): 즉시 실행
-   - NEEDS_APPROVAL (DROP/DELETE/TRUNCATE/ALTER): 승인 요청 생성
+   - AUTO_ALLOWED (CREATE/INSERT): 즉시 실행
+   - NEEDS_APPROVAL (UPDATE/DROP/DELETE/TRUNCATE/ALTER): 승인 요청 생성
    - FORBIDDEN: 차단
 6. **결과 요약**: 실행 결과를 LLM에 전달하여 사용자 친화적 자연어 요약을 생성합니다.
 
@@ -258,7 +258,7 @@ def _handle_safe(question: str, sql: str, user_id: str) -> dict:
 
 def _handle_auto_allowed(question: str, sql: str, user_id: str) -> dict:
     """
-    AUTO_ALLOWED (CREATE/INSERT/UPDATE) SQL 처리 — 승인 없이 즉시 실행.
+    AUTO_ALLOWED (CREATE/INSERT) SQL 처리 — 승인 없이 즉시 실행.
     """
     exec_result = execute_write(sql)
 
@@ -307,7 +307,7 @@ def _handle_needs_approval(
     question: str, sql: str, user_id: str, reason: str
 ) -> dict:
     """
-    NEEDS_APPROVAL (DROP/DELETE/TRUNCATE/ALTER) SQL 처리 — 승인 요청 생성.
+    NEEDS_APPROVAL (UPDATE/DROP/DELETE/TRUNCATE/ALTER) SQL 처리 — 승인 요청 생성.
 
     실행하지 않고 approval_requests 테이블에 요청을 저장합니다.
     관리자가 승인 후 execute_approved()로 실행합니다.

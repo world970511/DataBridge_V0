@@ -219,6 +219,11 @@ def process_query(question: str, user_id: str = "system") -> dict:
     if intent == "create_mart":
         return _process_mart_query(question, user_id)
 
+    # 배치 작업 예약 요청 → 승인 대기 초안 생성
+    if intent == "create_job":
+        from agent.tools.draft_job import draft_job
+        return draft_job(question, user_id)
+
     # 배치 작업 의도 처리
     if intent == "manage_job":
         return _process_job_query(question, user_id)
@@ -270,6 +275,12 @@ def classify_intent(question: str) -> str:
     """
     question_lower = question.lower()
 
+    # 배치 작업 예약 ("매일 7시에 이 URL 수집해줘")
+    # 요청 안의 테이블명이나 "만들어줘" 때문에 다른 의도로 분류되지 않도록 먼저 확인
+    from agent.tools.draft_job import is_job_request
+    if is_job_request(question):
+        return "create_job"
+
     # 0단계: 목록 조회 키워드 체크 (가장 빠른 경로)
     # 단, 특정 문서명/테이블명이 포함된 경우는 단순 목록이 아니라
     # 시맨틱 검색 의도일 수 있으므로, 카탈로그 매칭과 함께 판단합니다.
@@ -301,6 +312,10 @@ def classify_intent(question: str) -> str:
         )
         if has_specific_image:
             return "image"
+
+        # "등록된 배치 목록 보여줘"
+        if any(kw in question_lower for kw in _JOB_KEYWORDS):
+            return "manage_job"
 
         # 특정 항목 없이 일반 목록 요청
         # "pdf 목록", "파일 목록", "문서 목록" 등 → list_doc
@@ -823,7 +838,7 @@ def _process_job_query(question: str, user_id: str) -> dict:
 
     질의 내용에 따라 배치 작업 목록 조회, 상태 확인, 수동 실행 등을 수행합니다.
     현재는 목록 조회와 상태 확인을 지원하며,
-    작업 생성/수정/삭제는 관리자 UI를 통해 처리하도록 안내합니다.
+    작업 생성은 agent.tools.draft_job이, 수정/삭제는 관리자 UI가 담당합니다.
 
     Args:
         question: 사용자의 배치 작업 관련 질의.
@@ -833,6 +848,9 @@ def _process_job_query(question: str, user_id: str) -> dict:
         배치 작업 관리 결과 딕셔너리.
     """
     from agent.tools.manage_jobs import list_jobs, get_recent_history
+    from jobs.scheduler import get_timezone
+
+    tz = get_timezone()
 
     question_lower = question.lower()
 
@@ -844,7 +862,7 @@ def _process_job_query(question: str, user_id: str) -> dict:
             for h in history:
                 status_icon = "✅" if h["status"] == "success" else "❌"
                 job_name = h.get("job_name", f"job#{h['job_id']}")
-                started = h["started_at"].strftime("%Y-%m-%d %H:%M") if h.get("started_at") else "-"
+                started = h["started_at"].astimezone(tz).strftime("%Y-%m-%d %H:%M") if h.get("started_at") else "-"
                 elapsed = f"{h['execution_time']:.1f}s" if h.get("execution_time") else "-"
                 lines.append(f"  {status_icon} {job_name} | {started} | {elapsed} | {h.get('rows_affected', 0)}행")
             answer = f"📋 최근 배치 작업 실행 이력 ({len(history)}건):\n" + "\n".join(lines)
@@ -865,7 +883,7 @@ def _process_job_query(question: str, user_id: str) -> dict:
         for j in jobs:
             active_icon = "🟢" if j["is_active"] else "🔴"
             last_status = j.get("last_status") or "미실행"
-            last_run = j["last_run_at"].strftime("%Y-%m-%d %H:%M") if j.get("last_run_at") else "미실행"
+            last_run = j["last_run_at"].astimezone(tz).strftime("%Y-%m-%d %H:%M") if j.get("last_run_at") else "미실행"
             lines.append(
                 f"  {active_icon} [{j['id']}] {j['job_name']}\n"
                 f"      cron: {j['cron_expr']} | 마지막: {last_run} ({last_status})\n"
@@ -875,7 +893,7 @@ def _process_job_query(question: str, user_id: str) -> dict:
     else:
         answer = "📋 등록된 배치 작업이 없습니다."
 
-    answer += "\n\n💡 배치 작업 생성/수정/삭제는 관리자 페이지에서 가능합니다."
+    answer += "\n\n💡 새 예약은 채팅으로 요청할 수 있고(관리자 승인 필요), 수정·중지·삭제는 관리자 페이지에서 가능합니다."
 
     log_action(
         action_type="job_query",

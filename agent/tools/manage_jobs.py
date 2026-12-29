@@ -1,7 +1,7 @@
 """
 배치 작업 관리 도구.
 
-SQL 기반 배치 작업의 생성·조회·활성화/비활성화·수동 실행·삭제를 담당합니다.
+배치 작업(SQL, 웹 수집 등)의 생성·조회·활성화/비활성화·수동 실행·삭제를 담당합니다.
 cron 표현식으로 주기적 실행 일정을 설정하며, 실행 이력을 batch_job_history에 기록합니다.
 
 배치 작업은 주로 데이터 마트 갱신, 정기 집계, 데이터 정리 등에 사용됩니다.
@@ -9,7 +9,7 @@ cron 표현식으로 주기적 실행 일정을 설정하며, 실행 이력을 b
 
 DB 스키마 (init.sql에 이미 존재):
     batch_jobs:
-        id, job_name, description, sql_text, cron_expr,
+        id, job_name, description, job_type, params, sql_text, cron_expr,
         is_active, last_run_at, last_status, created_by, created_at, updated_at
 
     batch_job_history:
@@ -19,7 +19,7 @@ DB 스키마 (init.sql에 이미 존재):
 의존 모듈:
     - db.connection: execute_query(), execute_command(), get_cursor() — DB 접근
     - agent._audit: log_action() — 감사 로그
-    - agent.tools.query_db: execute_write() — SQL 실행 (배치)
+    - jobs.executor: execute_job() — 작업 실행
 
 사용 예시:
     from agent.tools.manage_jobs import create_job, list_jobs, run_job
@@ -36,14 +36,35 @@ DB 스키마 (init.sql에 이미 존재):
     result = run_job(job_id)
 """
 
+import json
 import logging
-import time
+from datetime import datetime
 from typing import Optional
 
 from db.connection import execute_query, execute_command, get_cursor
 from agent._audit import log_action
+from jobs.tasks import SQL_TYPE, clean_params
 
 logger = logging.getLogger(__name__)
+
+
+def check_job(job_name: str, cron_expr: str, job_type: str = SQL_TYPE,
+              sql_text: str = "", params: Optional[dict] = None) -> dict:
+    """
+    등록할 작업의 내용을 검사하고 정리된 설정값을 반환.
+
+    Raises: ValueError — 사용자에게 보여줄 수 있는 메시지.
+    """
+    if not job_name or not job_name.strip():
+        raise ValueError("작업명을 입력해 주세요.")
+    if job_type == SQL_TYPE and not (sql_text or "").strip():
+        raise ValueError("SQL을 입력해 주세요.")
+    if not _validate_cron(cron_expr):
+        raise ValueError("Cron 표현식이 잘못되었거나 실행되는 시각이 없습니다.")
+    cleaned = {} if job_type == SQL_TYPE else clean_params(job_type, params)
+    if get_job_by_name(job_name.strip()):
+        raise ValueError(f"이미 사용 중인 작업명입니다: {job_name.strip()}")
+    return cleaned
 
 
 def create_job(
@@ -52,6 +73,8 @@ def create_job(
     sql_text: str,
     cron_expr: str,
     created_by: str = "system",
+    job_type: str = SQL_TYPE,
+    params: Optional[dict] = None,
 ) -> Optional[int]:
     """
     배치 작업을 생성하여 batch_jobs에 등록.
@@ -59,36 +82,34 @@ def create_job(
     Args:
         job_name: 고유 작업명 (예: "daily_sales_refresh").
         description: 작업 설명.
-        sql_text: 실행할 SQL 문.
+        sql_text: 실행할 SQL 문 (job_type이 'sql'일 때만 사용).
         cron_expr: cron 표현식 (예: "0 7 * * *" = 매일 07:00).
         created_by: 생성자 username.
+        job_type: 'sql' 또는 jobs/tasks/에 등록된 작업 이름.
+        params: SQL 이외 작업의 설정값.
 
     Returns:
         생성된 작업 ID. 실패 시 None.
     """
-    # 기본 검증
-    if not job_name or not job_name.strip():
-        logger.error("Job name is empty")
+    try:
+        params = check_job(job_name, cron_expr, job_type, sql_text, params)
+    except ValueError as e:
+        logger.error(f"Invalid batch job: {e}")
         return None
-
-    if not sql_text or not sql_text.strip():
-        logger.error("SQL text is empty")
-        return None
-
-    if not _validate_cron(cron_expr):
-        logger.error(f"Invalid cron expression: {cron_expr}")
-        return None
+    if job_type != SQL_TYPE:
+        sql_text = ""
 
     try:
         with get_cursor(dict_cursor=True) as cur:
             cur.execute(
                 """
                 INSERT INTO batch_jobs
-                    (job_name, description, sql_text, cron_expr, is_active, created_by)
-                VALUES (%s, %s, %s, %s, TRUE, %s)
+                    (job_name, description, job_type, params, sql_text, cron_expr, is_active, created_by)
+                VALUES (%s, %s, %s, %s, %s, %s, TRUE, %s)
                 RETURNING id
                 """,
-                (job_name.strip(), description, sql_text.strip(), cron_expr.strip(), created_by),
+                (job_name.strip(), description, job_type, json.dumps(params, ensure_ascii=False),
+                 sql_text.strip(), cron_expr.strip(), created_by),
             )
             row = cur.fetchone()
             job_id = row["id"] if row else None
@@ -103,6 +124,8 @@ def create_job(
                 metadata={
                     "job_id": job_id,
                     "job_name": job_name,
+                    "job_type": job_type,
+                    "params": params,
                     "cron_expr": cron_expr,
                 },
             )
@@ -127,7 +150,7 @@ def list_jobs(active_only: bool = False) -> list[dict]:
     """
     try:
         sql = """
-            SELECT id, job_name, description, sql_text, cron_expr,
+            SELECT id, job_name, description, job_type, params, sql_text, cron_expr,
                    is_active, last_run_at, last_status,
                    created_by, created_at, updated_at
             FROM batch_jobs
@@ -308,89 +331,17 @@ def run_job(job_id: int) -> dict:
             "history_id": int | None,
         }
     """
-    job = get_job(job_id)
-    if not job:
-        return {
-            "success": False,
-            "message": f"작업을 찾을 수 없습니다: id={job_id}",
-            "rows_affected": 0,
-            "execution_time": 0.0,
-            "history_id": None,
-        }
+    from jobs.executor import execute_job
 
-    job_name = job["job_name"]
-    sql_text = job["sql_text"]
-
-    # 이력 레코드 생성 (status=running)
-    history_id = _create_history(job_id, status="running")
-
-    start_time = time.time()
-
-    try:
-        # SQL 실행
-        from agent.tools.query_db import execute_write
-        exec_result = execute_write(sql_text)
-
-        elapsed = time.time() - start_time
-        rows_affected = exec_result.get("rows_affected", 0)
-
-        if exec_result["success"]:
-            # 성공: 이력 + 작업 상태 갱신
-            _finish_history(history_id, "success", rows_affected, elapsed)
-            _update_job_status(job_id, "success")
-
-            message = f"배치 작업 '{job_name}' 실행 완료: {rows_affected}행 영향, {elapsed:.1f}초"
-            logger.info(message)
-
-            log_action(
-                action_type="job_execute",
-                query_text=f"배치 작업 실행: {job_name}",
-                sql_generated=sql_text,
-                result_summary=message,
-                status="success",
-                metadata={"job_id": job_id, "rows_affected": rows_affected},
-            )
-
-            return {
-                "success": True,
-                "message": message,
-                "rows_affected": rows_affected,
-                "execution_time": elapsed,
-                "history_id": history_id,
-            }
-        else:
-            # SQL 실행 실패
-            elapsed = time.time() - start_time
-            error_msg = exec_result.get("error", "Unknown error")
-            _finish_history(history_id, "failed", 0, elapsed, error_msg)
-            _update_job_status(job_id, "failed")
-
-            message = f"배치 작업 '{job_name}' 실패: {error_msg}"
-            logger.error(message)
-
-            return {
-                "success": False,
-                "message": message,
-                "rows_affected": 0,
-                "execution_time": elapsed,
-                "history_id": history_id,
-            }
-
-    except Exception as e:
-        elapsed = time.time() - start_time
-        error_msg = str(e).strip()
-        _finish_history(history_id, "failed", 0, elapsed, error_msg)
-        _update_job_status(job_id, "failed")
-
-        logger.error(f"Batch job execution error: job_id={job_id}, error={error_msg}")
-
-        return {
-            "success": False,
-            "message": f"배치 작업 실행 중 오류: {error_msg}",
-            "rows_affected": 0,
-            "execution_time": elapsed,
-            "history_id": history_id,
-        }
+    result = execute_job(job_id, force=True)
+    log_action(
+        action_type="job_execute",
+        query_text=f"배치 작업 수동 실행: id={job_id}",
+        result_summary=result["message"],
+        status="success" if result["success"] else "failed",
+        metadata={"job_id": job_id, "rows_affected": result["rows_affected"]},
+    )
+    return result
 
 
 def get_job_history(job_id: int, limit: int = 20) -> list[dict]:
@@ -452,67 +403,9 @@ def get_recent_history(limit: int = 50) -> list[dict]:
 # ── 내부 헬퍼 함수들 ──
 
 
-def _create_history(job_id: int, status: str = "running") -> Optional[int]:
-    """batch_job_history에 실행 이력 레코드를 생성."""
-    try:
-        with get_cursor(dict_cursor=True) as cur:
-            cur.execute(
-                """
-                INSERT INTO batch_job_history (job_id, status)
-                VALUES (%s, %s)
-                RETURNING id
-                """,
-                (job_id, status),
-            )
-            row = cur.fetchone()
-            return row["id"] if row else None
-    except Exception as e:
-        logger.error(f"Failed to create job history: {e}")
-        return None
-
-
-def _finish_history(
-    history_id: Optional[int],
-    status: str,
-    rows_affected: int,
-    execution_time: float,
-    error_message: str = None,
-):
-    """batch_job_history의 실행 이력 레코드를 완료 상태로 갱신."""
-    if not history_id:
-        return
-    try:
-        execute_command(
-            """
-            UPDATE batch_job_history
-            SET finished_at = NOW(), status = %s,
-                rows_affected = %s, execution_time = %s, error_message = %s
-            WHERE id = %s
-            """,
-            (status, rows_affected, execution_time, error_message, history_id),
-        )
-    except Exception as e:
-        logger.error(f"Failed to finish job history {history_id}: {e}")
-
-
-def _update_job_status(job_id: int, status: str):
-    """batch_jobs의 last_run_at, last_status를 갱신."""
-    try:
-        execute_command(
-            """
-            UPDATE batch_jobs
-            SET last_run_at = NOW(), last_status = %s, updated_at = NOW()
-            WHERE id = %s
-            """,
-            (status, job_id),
-        )
-    except Exception as e:
-        logger.error(f"Failed to update job status {job_id}: {e}")
-
-
 def _validate_cron(cron_expr: str) -> bool:
     """
-    cron 표현식의 기본 형식을 검증.
+    cron 표현식의 형식과 실제로 실행되는 시각이 있는지 검증.
 
     5개 필드(분 시 일 월 요일)를 기대합니다.
     각 필드는 숫자, *, /, -, , 를 허용합니다.
@@ -537,4 +430,5 @@ def _validate_cron(cron_expr: str) -> bool:
         if not cron_field_re.match(part):
             return False
 
-    return True
+    from jobs.schedule import next_runs
+    return bool(next_runs(cron_expr, datetime.now()))
