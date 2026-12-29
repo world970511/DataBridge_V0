@@ -25,7 +25,6 @@ jobs:
       - name: Copy docs/wiki to the wiki
         env:
           GH_TOKEN: ${{ github.token }}
-        # actions/checkout은 저장소에 남은 .claude/worktrees 항목을 깨진 submodule로 보고 실패하므로 직접 clone
         run: |
           url="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}"
           git clone --depth 1 --branch main "${url}.git" repo

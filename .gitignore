@@ -32,3 +32,6 @@ ollama_data/
 
 # Data (user data should not be committed)
 /data/
+
+# Claude Code worktrees
+.claude/worktrees/
