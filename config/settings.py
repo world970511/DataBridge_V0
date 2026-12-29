@@ -213,6 +213,8 @@ class Settings:
     auth: AuthConfig = field(default_factory=AuthConfig)
     app_port: int = 8501
     job_log_dir: str = "./logs/jobs"
+    # 배치 작업의 cron 시각을 해석할 시간대 (IANA 이름)
+    scheduler_timezone: str = "Asia/Seoul"
 
 
 def load_settings() -> Settings:
@@ -332,6 +334,7 @@ def load_settings() -> Settings:
         auth=auth,
         app_port=int(os.getenv("APP_PORT", "8501")),
         job_log_dir=os.getenv("JOB_LOG_DIR", "./logs/jobs"),
+        scheduler_timezone=os.getenv("SCHEDULER_TIMEZONE", "Asia/Seoul"),
     )
 
 

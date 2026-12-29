@@ -304,27 +304,36 @@ def _render_jobs_tab():
         list_jobs, create_job, toggle_job, delete_job, run_job,
         get_job_history, get_recent_history,
     )
-    from jobs.scheduler import is_running as scheduler_is_running, start as scheduler_start, stop as scheduler_stop
+    from jobs.scheduler import get_status, get_timezone, set_enabled
     from auth.session import get_current_user
 
     st.caption("배치 작업의 등록·실행·이력을 관리합니다.")
 
-    # ── 스케줄러 상태 ──
+    # ── 스케줄러 상태 (worker 프로세스에서 실행되므로 DB로 조회·제어) ──
+    scheduler = get_status()
+    tz = get_timezone()
+
+    def local_time(value) -> str:
+        return value.astimezone(tz).strftime("%Y-%m-%d %H:%M:%S") if value else "—"
+
     with st.container(border=True):
         col_status, col_action = st.columns([3, 1])
         with col_status:
-            if scheduler_is_running():
-                st.success("🟢 스케줄러 실행 중 — 활성 작업이 cron 일정에 따라 자동 실행됩니다.")
-            else:
+            if not scheduler["enabled"]:
                 st.warning("🔴 스케줄러 중지됨 — 수동 실행만 가능합니다.")
+            elif scheduler["alive"]:
+                st.success(f"🟢 스케줄러 실행 중 — 활성 작업이 cron 일정에 따라 자동 실행됩니다. (시간대: {tz})")
+            else:
+                st.error("⚠️ worker가 응답하지 않습니다 — 예약 작업과 파일 감시가 동작하지 않습니다. "
+                         "`docker compose logs worker`를 확인하세요.")
         with col_action:
-            if scheduler_is_running():
+            if scheduler["enabled"]:
                 if st.button("⏹ 스케줄러 중지", use_container_width=True):
-                    scheduler_stop()
+                    set_enabled(False)
                     st.rerun()
             else:
                 if st.button("▶️ 스케줄러 시작", use_container_width=True):
-                    scheduler_start()
+                    set_enabled(True)
                     st.rerun()
 
     st.markdown("---")
@@ -339,7 +348,10 @@ def _render_jobs_tab():
             job_desc = st.text_input("설명", placeholder="예: 일별 매출 마트 갱신")
             job_sql = st.text_area("SQL", height=120, placeholder="CREATE TABLE mart_... AS SELECT ...")
             job_cron = st.text_input("Cron 표현식", placeholder="0 7 * * *")
-            st.caption("분 시 일 월 요일 (예: `0 7 * * *` = 매일 07:00)")
+            st.caption(
+                f"분 시 일 월 요일 — 시간대 {tz}  \n"
+                "`0 7 * * *` = 매일 07:00, `0 9 * * 1` = 매주 월요일 09:00 (요일: 0·7=일, 1=월 … 6=토)"
+            )
             submitted = st.form_submit_button("등록", use_container_width=True)
 
         if submitted:
@@ -375,7 +387,7 @@ def _render_jobs_tab():
                 active = job["is_active"]
                 status_icon = "🟢" if active else "⏸️"
                 last_status = job.get("last_status") or "—"
-                last_run = str(job.get("last_run_at") or "—")[:19]
+                last_run = local_time(job.get("last_run_at"))
 
                 with st.expander(
                     f"{status_icon} **{job['job_name']}** | "
@@ -387,7 +399,7 @@ def _render_jobs_tab():
                     st.code(job["sql_text"], language="sql")
                     st.caption(
                         f"생성자: {job.get('created_by', '—')} | "
-                        f"생성일: {str(job.get('created_at', ''))[:19]}"
+                        f"생성일: {local_time(job.get('created_at'))}"
                     )
 
                     # 액션 버튼
@@ -431,7 +443,7 @@ def _render_jobs_tab():
                             for h in history:
                                 h_status = h.get("status", "")
                                 h_icon = "✅" if h_status == "success" else "❌" if h_status == "failed" else "⏳"
-                                h_time = str(h.get("started_at", ""))[:19]
+                                h_time = local_time(h.get("started_at"))
                                 h_elapsed = h.get("execution_time")
                                 h_elapsed_str = f"{h_elapsed:.1f}초" if h_elapsed else "—"
                                 h_rows = h.get("rows_affected", 0)
@@ -457,6 +469,8 @@ def _render_jobs_tab():
         existing_cols = [c for c in display_cols if c in df.columns]
         if existing_cols:
             df_display = df[existing_cols].copy()
+            if "started_at" in df_display.columns:
+                df_display["started_at"] = df_display["started_at"].map(local_time)
             col_rename = {
                 "job_name": "작업명",
                 "status": "상태",

@@ -312,6 +312,9 @@ CREATE INDEX IF NOT EXISTS idx_noti_log_event ON notification_log(event_type);
 -- CREATE TABLE IF NOT EXISTS notification_subscriptions ( ... );  -- 위 DDL 참조
 -- CREATE TABLE IF NOT EXISTS notification_log ( ... );            -- 위 DDL 참조
 
+-- 파일 적재 상태(file_load_state)와 스케줄러 상태(scheduler_state)는
+-- 기존 배포에도 적용되도록 db/runtime_schema.py가 앱 기동 시 생성합니다.
+
 -- 초기 설정값 삽입 (ON CONFLICT로 중복 방지)
 INSERT INTO llm_settings (setting_key, setting_value, description) VALUES
     ('orchestrator_provider', 'ollama', '오케스트레이터 LLM 프로바이더 (ollama/openai/anthropic)'),
