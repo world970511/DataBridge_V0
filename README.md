@@ -191,6 +191,8 @@ docker compose up -d
 | [MCP/OpenWebUI 비교](../../wiki/비교) | 기존 도구와의 차이점 |
 | [FAQ](../../wiki/FAQ) | 자주 묻는 질문 전체 |
 
+> 문서는 `docs/wiki`에서 수정합니다. `main`에 반영되면 Wiki로 자동 복사되며, 이 문서들을 Wiki 화면에서 직접 고친 내용은 덮어써집니다.
+
 ---
 
 ## FAQ
