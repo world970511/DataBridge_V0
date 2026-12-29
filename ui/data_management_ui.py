@@ -2,7 +2,7 @@
 DataBridge 데이터 관리 페이지.
 
 등록된 테이블, 문서, 이미지를 조회하고 삭제 요청을 생성합니다.
-삭제는 즉시 실행되지 않고 관리자 승인을 거쳐야 합니다.
+삭제와 개인정보 원본 열람은 관리자 승인을 거쳐야 합니다.
 
 의존 모듈:
     - catalog.catalog: list_tables(), list_documents(), list_images()
@@ -18,6 +18,9 @@ import streamlit as st
 from catalog.catalog import list_tables, list_documents, list_images
 from approval.approval_manager import create_delete_request
 from auth.session import get_current_user
+from privacy.access import list_active_grants
+from privacy.store import get_pii_columns
+from ui.privacy_ui import render_table_privacy
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +50,10 @@ def _render_tables_tab():
 
     st.markdown(f"### 등록된 테이블 ({len(tables)}건)")
 
+    user = get_current_user()
+    pii_columns = get_pii_columns()
+    grants = {g["table_name"]: g for g in list_active_grants(user["username"])}
+
     for table in tables:
         with st.container(border=True):
             col1, col2 = st.columns([4, 1])
@@ -74,6 +81,9 @@ def _render_tables_tab():
                             "column_count": table.get("column_count", 0),
                         },
                     )
+            if table.get("file_type") != "external_db":
+                name = table["table_name"]
+                render_table_privacy(name, pii_columns.get(name, {}), grants)
 
 
 def _render_documents_tab():

@@ -23,6 +23,7 @@ from config.settings import get_settings
 from db.connection import check_connection as check_db
 from db.runtime_schema import ensure_runtime_schema
 from jobs import scheduler
+from privacy.store import sync_all
 from rag.embedder import check_chroma_connection
 from watcher.file_watcher import start_watcher
 from watcher.initial_scan import initial_scan
@@ -46,6 +47,7 @@ def startup_checks():
         logger.error("PostgreSQL connection failed!")
         sys.exit(1)
     ensure_runtime_schema()
+    sync_all()  # 기존 테이블의 개인정보 검사 및 조회 권한 부여
 
     if not check_chroma_connection():
         logger.error("ChromaDB connection failed!")

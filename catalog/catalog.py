@@ -46,6 +46,10 @@ def register_table(
     Rich Catalog 필드(description, tags 등)가 None이면 기존 값을 유지합니다
     (COALESCE 패턴). 이를 통해 기존 코드에서 새 필드 없이 호출해도 정상 동작합니다.
     """
+    from privacy.store import is_system_table
+    if is_system_table(table_name):
+        raise ValueError(f"시스템 테이블과 이름이 같아 등록할 수 없습니다: {table_name}")
+
     with get_cursor() as cur:
         cur.execute(
             """
@@ -86,6 +90,10 @@ def register_table(
             ),
         )
     logger.info(f"Table registered in catalog: {table_name} (category={data_category})")
+
+    # 개인정보를 검사하고 조회 권한을 부여. 이 단계를 거치지 않은 테이블은 AI가 조회할 수 없습니다.
+    from privacy.store import sync_table
+    sync_table(table_name)
 
 
 def list_tables() -> list[dict]:
@@ -131,6 +139,10 @@ def remove_table(table_name: str):
     with get_cursor() as cur:
         cur.execute("DELETE FROM catalog_tables WHERE table_name = %s", (table_name,))
     logger.info(f"Table removed from catalog: {table_name}")
+
+    # 가린 사본, 개인정보 컬럼 정보, 열람 승인도 함께 정리
+    from privacy.store import sync_table
+    sync_table(table_name)
 
 
 # ============================================

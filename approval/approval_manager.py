@@ -307,7 +307,8 @@ def execute_approved(request_id: int) -> dict:
     try:
         # 승인 상태 확인
         rows = execute_query(
-            "SELECT id, sql_text, status, requested_by FROM approval_requests WHERE id = %s",
+            "SELECT id, request_type, sql_text, status, requested_by "
+            "FROM approval_requests WHERE id = %s",
             (request_id,),
         )
 
@@ -315,6 +316,9 @@ def execute_approved(request_id: int) -> dict:
             return {"success": False, "message": "요청을 찾을 수 없습니다.", "rows_affected": 0}
 
         request = rows[0]
+
+        if request.get("request_type") in ("pii_access", "delete_resource"):
+            return {"success": False, "message": "SQL 실행 요청이 아닙니다.", "rows_affected": 0}
 
         if request["status"] != "approved":
             return {
@@ -325,7 +329,9 @@ def execute_approved(request_id: int) -> dict:
 
         # SQL 실행
         sql = request["sql_text"]
-        affected = execute_command(sql)
+        # 원본 권한으로 실행하고, 개인정보가 옮겨 간 컬럼을 같은 트랜잭션에서 가림
+        from privacy.store import run_admin_sql
+        affected = run_admin_sql(sql)
 
         result_summary = f"실행 완료: {affected}행 영향받음"
 

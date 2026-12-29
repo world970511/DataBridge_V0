@@ -43,6 +43,16 @@ def sanitize_table_name(name: str) -> str:
     return name.lower()
 
 
+def check_table_name(table_name: str):
+    """적재는 같은 이름의 테이블을 지우고 다시 만들므로, 시스템 테이블과 이름이 같으면 거부."""
+    from privacy.store import is_system_table
+
+    if is_system_table(table_name):
+        raise ValueError(
+            f"'{table_name}'은(는) 시스템이 사용하는 이름입니다. 파일 이름을 바꿔 주세요."
+        )
+
+
 def df_to_pg_types(df: pd.DataFrame) -> list[tuple[str, str]]:
     """
     pandas DataFrame의 각 컬럼 dtype을 PostgreSQL 타입 문자열로 매핑.

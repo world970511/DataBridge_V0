@@ -20,7 +20,7 @@ SQL 에이전트 모듈 — 자연어 질의를 SQL로 변환하여 실행하고
 의존 모듈:
     - agent._llm: generate() — Ollama LLM 호출
     - agent._audit: log_action() — 감사 로그 기록
-    - agent.tools.query_db: validate_sql(), execute_select(), execute_write() — SQL 실행
+    - agent.tools.query_db: validate_sql(), execute_select(), execute_auto_write() — SQL 실행
     - agent.tools.list_tables: get_all_tables_summary() — 스키마 정보
     - approval.sql_classifier: classify_sql(), SqlCategory — SQL 위험도 분류
     - approval.approval_manager: create_request() — 승인 요청 생성
@@ -37,7 +37,7 @@ import re
 
 from agent._llm import generate
 from agent._audit import log_action
-from agent.tools.query_db import validate_sql, execute_select, execute_write
+from agent.tools.query_db import validate_sql, execute_select, execute_auto_write
 from agent.tools.list_tables import get_all_tables_summary
 from approval.sql_classifier import classify_sql, SqlCategory
 from approval.approval_manager import create_request
@@ -59,6 +59,7 @@ Rules:
 - Use appropriate column aliases that match the user's language
 - Include proper GROUP BY when using aggregate functions
 - Add LIMIT when results might be too many
+- Columns marked [MASKED] hold tokens such as "[이름 3f9a1c2b7d04]" instead of real values. COUNT, DISTINCT, GROUP BY and JOIN on them are accurate, but never compare them with literal values
 
 {schema}
 """
@@ -85,7 +86,7 @@ def process(question: str, user_id: str = "system") -> dict:
     4. 추출된 SQL을 classify_sql()로 4단계 분류
     5. 분류에 따른 처리:
        - SAFE: validate_sql() → execute_select() → 결과 요약
-       - AUTO_ALLOWED: execute_write() → 결과 메시지
+       - AUTO_ALLOWED: execute_auto_write() → 결과 메시지
        - NEEDS_APPROVAL: create_request() → 승인 대기 메시지
        - FORBIDDEN: 차단 메시지
     6. 각 단계의 결과를 audit_log에 기록
@@ -260,7 +261,10 @@ def _handle_auto_allowed(question: str, sql: str, user_id: str) -> dict:
     """
     AUTO_ALLOWED (CREATE/INSERT) SQL 처리 — 승인 없이 즉시 실행.
     """
-    exec_result = execute_write(sql)
+    exec_result = execute_auto_write(sql)
+
+    if exec_result.get("needs_approval"):
+        return _handle_needs_approval(question, sql, user_id, exec_result["error"])
 
     if not exec_result["success"]:
         log_action(

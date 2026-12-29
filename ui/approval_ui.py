@@ -32,6 +32,7 @@ from approval.approval_manager import (
     execute_delete_approved,
 )
 from auth.session import get_current_user, is_admin
+from ui.privacy_ui import render_access_request, render_active_grants
 
 logger = logging.getLogger(__name__)
 
@@ -57,11 +58,13 @@ def render_approval_page():
 def _render_admin_approval_view():
     """관리자용 승인 관리 뷰 — pending 요청 목록 + 승인/거부/실행."""
     st.title("✅ 승인 관리")
-    st.caption("위험 SQL 요청을 검토하고 승인/거부합니다.")
+    st.caption("SQL 실행, 리소스 삭제, 개인정보 열람 요청을 검토하고 승인/거부합니다.")
 
     # 새로고침 버튼
     if st.button("🔄 새로고침"):
         st.rerun()
+
+    render_active_grants()
 
     pending = list_pending()
 
@@ -75,6 +78,8 @@ def _render_admin_approval_view():
         with st.container(border=True):
             if req.get("request_type") == "delete_resource":
                 _render_delete_request(req)
+            elif req.get("request_type") == "pii_access":
+                render_access_request(req)
             else:
                 _render_sql_request(req)
 
@@ -257,7 +262,7 @@ def _approve_and_execute_delete(request_id: int):
 def _render_user_request_view(username: str):
     """일반 유저용 — 본인 요청 상태 조회."""
     st.title("📋 내 요청 현황")
-    st.caption("내가 요청한 SQL 승인 현황을 확인합니다.")
+    st.caption("내가 요청한 SQL 실행, 삭제, 개인정보 열람의 승인 현황을 확인합니다.")
 
     requests = list_user_requests(username)
 
@@ -284,8 +289,9 @@ def _render_user_request_view(username: str):
             with col2:
                 st.markdown(f"{icon} **{status.upper()}**")
 
-            with st.expander("SQL 보기"):
-                st.code(req.get("sql_text", ""), language="sql")
+            if req.get("request_type") != "pii_access":
+                with st.expander("SQL 보기"):
+                    st.code(req.get("sql_text", ""), language="sql")
 
             # 결과 요약 (있는 경우)
             result_summary = req.get("result_summary")

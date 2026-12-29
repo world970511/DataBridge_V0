@@ -5,6 +5,9 @@ requests>=2.31,<3.0
 pyyaml>=6.0,<7.0
 python-dotenv>=1.0,<2.0
 
+# === SQL 분석 (개인정보 컬럼 계보) ===
+sqlglot>=30.0,<31.0
+
 # === File Watcher ===
 watchdog>=4.0,<5.0
 
