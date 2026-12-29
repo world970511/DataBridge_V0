@@ -244,6 +244,8 @@ def delete_user(username: str, hard_delete: bool = False) -> bool:
         with get_cursor() as cur:
             if hard_delete:
                 cur.execute("DELETE FROM users WHERE username = %s", (username,))
+                # 같은 이름으로 다시 만든 계정에 이전 대화가 보이지 않도록 함께 삭제
+                cur.execute("DELETE FROM chat_sessions WHERE user_id = %s", (username,))
             else:
                 cur.execute(
                     "UPDATE users SET is_active = FALSE, updated_at = NOW() WHERE username = %s",

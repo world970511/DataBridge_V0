@@ -494,8 +494,11 @@ def _execute_mart_sql(sql: str, mart_name: str) -> dict:
 
 def _build_internal_mart(sql: str, mart_name: str) -> dict:
     """내부 테이블로 마트를 만들고 execute_write()와 같은 형식의 결과를 반환."""
+    from watcher.loader.on_demand_loader import ensure_loaded
+
     timeout_ms = get_settings().agent.query_timeout * 1000
     try:
+        ensure_loaded(sql)
         affected = build_mart(sql, mart_name, timeout_ms)
         return {"success": True, "rows_affected": affected, "error": None, "sql": sql}
     except Exception as e:

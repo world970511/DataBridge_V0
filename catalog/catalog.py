@@ -35,6 +35,7 @@ def register_table(
     sample_values: Optional[dict] = None,
     numeric_ratio: Optional[float] = None,
     avg_text_length: Optional[float] = None,
+    load_status: str = "loaded",
 ):
     """
     테이블 메타데이터를 catalog_tables에 UPSERT(INSERT 또는 UPDATE).
@@ -45,6 +46,8 @@ def register_table(
 
     Rich Catalog 필드(description, tags 등)가 None이면 기존 값을 유지합니다
     (COALESCE 패턴). 이를 통해 기존 코드에서 새 필드 없이 호출해도 정상 동작합니다.
+
+    load_status: 'pending'(등록만 하고 DB에 테이블 없음), 'loaded'(적재 완료), 'failed'(적재 실패).
     """
     from privacy.store import is_system_table
     if is_system_table(table_name):
@@ -56,8 +59,9 @@ def register_table(
             INSERT INTO catalog_tables
                 (table_name, source_file, file_type, row_count, column_count,
                  columns_json, description, data_category, tags,
-                 column_descriptions, sample_values, numeric_ratio, avg_text_length)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                 column_descriptions, sample_values, numeric_ratio, avg_text_length,
+                 load_status)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (table_name) DO UPDATE SET
                 source_file = EXCLUDED.source_file,
                 file_type = EXCLUDED.file_type,
@@ -71,6 +75,7 @@ def register_table(
                 sample_values = COALESCE(EXCLUDED.sample_values, catalog_tables.sample_values),
                 numeric_ratio = COALESCE(EXCLUDED.numeric_ratio, catalog_tables.numeric_ratio),
                 avg_text_length = COALESCE(EXCLUDED.avg_text_length, catalog_tables.avg_text_length),
+                load_status = EXCLUDED.load_status,
                 updated_at = NOW()
             """,
             (
@@ -87,9 +92,10 @@ def register_table(
                 json.dumps(sample_values, ensure_ascii=False) if sample_values else None,
                 numeric_ratio,
                 avg_text_length,
+                load_status,
             ),
         )
-    logger.info(f"Table registered in catalog: {table_name} (category={data_category})")
+    logger.info(f"Table registered in catalog: {table_name} (category={data_category}, status={load_status})")
 
     # 개인정보를 검사하고 조회 권한을 부여. 이 단계를 거치지 않은 테이블은 AI가 조회할 수 없습니다.
     from privacy.store import sync_table
@@ -110,7 +116,7 @@ def list_tables() -> list[dict]:
         SELECT table_name, source_file, file_type, row_count, column_count,
                columns_json, description, data_category, tags,
                column_descriptions, sample_values, numeric_ratio, avg_text_length,
-               created_at, updated_at
+               load_status, created_at, updated_at
         FROM catalog_tables
         ORDER BY updated_at DESC
         """
@@ -569,3 +575,22 @@ def get_table_tags() -> dict:
         "SELECT table_name, tags FROM catalog_tables WHERE tags IS NOT NULL"
     )
     return {r["table_name"]: r["tags"] or [] for r in rows}
+
+
+def update_load_status(table_name: str, status: str):
+    """테이블의 load_status를 변경 ('pending', 'loaded', 'failed')."""
+    with get_cursor() as cur:
+        cur.execute(
+            "UPDATE catalog_tables SET load_status = %s, updated_at = NOW() WHERE table_name = %s",
+            (status, table_name),
+        )
+    logger.info(f"Table load_status updated: {table_name} → {status}")
+
+
+def get_table_load_status(table_name: str) -> Optional[str]:
+    """특정 테이블의 load_status를 반환. 없으면 None."""
+    rows = execute_query(
+        "SELECT load_status FROM catalog_tables WHERE table_name = %s",
+        (table_name,),
+    )
+    return rows[0]["load_status"] if rows else None

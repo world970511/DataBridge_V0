@@ -62,8 +62,16 @@ def is_already_loaded(file_path: str, content_hash: Optional[str]) -> bool:
         return False
 
 
+def get_recorded_hash(file_path: str) -> Optional[str]:
+    """마지막으로 등록하거나 적재한 내용의 해시. 기록이 없으면 None."""
+    rows = execute_query(
+        "SELECT content_hash FROM file_load_state WHERE file_path = %s", (str(file_path),)
+    )
+    return rows[0]["content_hash"] if rows else None
+
+
 def mark_loaded(file_path: str, content_hash: Optional[str], tables: list[str]):
-    """적재에 성공한 파일의 해시와 생성된 테이블을 기록."""
+    """등록하거나 적재한 파일의 해시와 테이블 이름을 기록."""
     if not content_hash or not tables:
         return
     try:

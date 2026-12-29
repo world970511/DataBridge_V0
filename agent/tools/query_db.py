@@ -244,7 +244,10 @@ def execute_select(sql: str) -> dict:
     max_rows = settings.agent.max_query_rows
     timeout_ms = settings.agent.query_timeout * 1000  # 초 → 밀리초
 
+    from watcher.loader.on_demand_loader import ensure_loaded
+
     try:
+        ensure_loaded(sql)
         # 원본 개인정보와 시스템 테이블에 권한이 없는 계정으로 실행
         with reader_cursor(timeout_ms) as cur:
             cur.execute(sql)
@@ -389,8 +392,11 @@ def execute_auto_write(sql: str) -> dict:
     if not re.match(r"\s*(INSERT\s+INTO|CREATE\s+TABLE)\b", sql, re.IGNORECASE):
         return {**result, "needs_approval": True, "error": "INSERT, CREATE TABLE 이외의 문"}
 
+    from watcher.loader.on_demand_loader import ensure_loaded
+
     timeout_ms = get_settings().agent.query_timeout * 1000
     try:
+        ensure_loaded(sql)
         affected, created = writer_execute(sql, timeout_ms)
         for table_name in created:
             _register_created(table_name)

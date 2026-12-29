@@ -8,6 +8,7 @@
     pytest tests/test_file_state.py -v -m unit
 """
 
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
@@ -41,8 +42,11 @@ def fake_db():
         else:
             db["state"][params[0]] = {"content_hash": params[1], "table_names": params[2]}
 
+    # 테이블이 이미 DB에 있는 파일의 재적재를 검증. 처음 보는 파일은 test_on_demand_loader.py에서 다룸
     with patch.object(file_state, "execute_query", side_effect=query), \
-         patch.object(file_state, "execute_command", side_effect=command):
+         patch.object(file_state, "execute_command", side_effect=command), \
+         patch("watcher.loader.on_demand_loader.source_lock", return_value=nullcontext()), \
+         patch("watcher.loader.on_demand_loader.has_table", return_value=True):
         yield db
 
 

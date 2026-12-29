@@ -8,12 +8,15 @@ Excel (.xlsx, .xls) 파일을 pandas로 읽어 PostgreSQL 테이블로 자동 �
 
 import logging
 from pathlib import Path
+from typing import Callable, Iterable, Iterator, Optional
 
 import pandas as pd
 
 from db.connection import get_connection
 from catalog.catalog import register_table
+from privacy.store import record_pending_columns
 from watcher.loader._utils import (
+    build_catalog_entry,
     check_table_name,
     sanitize_table_name,
     log_file_process,
@@ -23,12 +26,103 @@ from watcher.loader._utils import (
 logger = logging.getLogger(__name__)
 
 
-def load_excel(file_path: str, data_category: str = "statistics") -> list[str]:
+def _open_sheets(file_path: str) -> tuple[list[str], Callable[[str], pd.DataFrame]]:
+    """시트 이름 목록과, 이름으로 시트를 읽는 함수를 반환."""
+    path = Path(file_path)
+    fmt = _detect_excel_format(path)
+    if fmt == "xml_spreadsheet":
+        logger.info(f"Detected XML Spreadsheet 2003: {file_path}")
+        sheets = _parse_xml_spreadsheet(file_path)
+        return list(sheets), sheets.__getitem__
+    engine = "xlrd" if fmt == "xls_binary" else "openpyxl"
+    book = pd.ExcelFile(file_path, engine=engine)
+    return book.sheet_names, lambda name: pd.read_excel(book, sheet_name=name)
+
+
+def _table_name(file_path: str, sheet_name: str, sheet_count: int) -> str:
+    """시트가 1개면 파일명, 여러 개면 파일명_시트명 (빈 시트도 개수에 포함)."""
+    base_name = sanitize_table_name(Path(file_path).stem)
+    return base_name if sheet_count == 1 else f"{base_name}_{sanitize_table_name(sheet_name)}"
+
+
+def get_table_names(file_path: str) -> list[str]:
+    """이 파일을 적재하면 만들어지는 테이블 이름. 읽을 수 없는 파일이면 빈 리스트."""
+    try:
+        names, _ = _open_sheets(file_path)
+    except Exception as e:
+        logger.warning(f"Cannot read sheet names: {file_path} ({e})")
+        return []
+    return [_table_name(file_path, name, len(names)) for name in names]
+
+
+def _iter_tables(file_path: str, only: Optional[Iterable[str]] = None) -> Iterator[tuple[str, pd.DataFrame]]:
+    """비어 있지 않은 시트를 (테이블 이름, 컬럼명을 정리한 DataFrame)으로 하나씩 반환."""
+    names, read = _open_sheets(file_path)
+    for sheet_name in names:
+        table_name = _table_name(file_path, sheet_name, len(names))
+        if only is not None and table_name not in only:
+            continue
+        df = read(sheet_name)
+        if df.empty:
+            logger.warning(f"Empty sheet: {sheet_name} in {file_path}")
+            continue
+        df.columns = [sanitize_table_name(str(c)) for c in df.columns]
+        yield table_name, df
+
+
+def _log_result(file_path: str, action: str, tables: list[str]):
+    log_file_process(
+        file_path, "excel", action,
+        ",".join(tables) if tables else None,
+        "success" if tables else "failed",
+        None if tables else "All sheets empty",
+    )
+
+
+def _log_failure(file_path: str, action: str, error: Exception):
+    logger.exception(f"Excel {action} failed: {file_path}")
+    log_file_process(file_path, "excel", action, None, "failed", str(error))
+
+    from notifications.dispatcher import emit_event
+    emit_event("file.failed", {"file": Path(file_path).name, "error": str(error)[:300]})
+
+
+def register_excel(file_path: str, data_category: str = "statistics") -> list[str]:
+    """
+    Excel 파일의 시트별 컬럼과 설명만 카탈로그에 등록 (DB 테이블은 만들지 않음).
+
+    실제 테이블은 처음 사용할 때 on_demand_loader가 load_excel()로 만듭니다.
+
+    Returns: 등록된 테이블 이름 리스트 (실패 시 빈 리스트).
+    """
+    registered = []
+    try:
+        for table_name, df in _iter_tables(file_path):
+            register_table(
+                **build_catalog_entry(table_name, df, file_path, "excel", data_category),
+                load_status="pending",
+            )
+            record_pending_columns(table_name, df)
+            registered.append(table_name)
+            logger.info(f"Excel sheet registered (pending): {table_name} ({len(df)} rows)")
+        _log_result(file_path, "register", registered)
+        return registered
+    except Exception as e:
+        _log_failure(file_path, "register", e)
+        return []
+
+
+def load_excel(
+    file_path: str,
+    data_category: str = "statistics",
+    only: Optional[Iterable[str]] = None,
+    refresh_metadata: bool = True,
+) -> list[str]:
     """
     Excel 파일의 모든 시트를 순회하며 각 시트를 PostgreSQL 테이블로 적재.
 
-    처리 흐름: pd.ExcelFile로 시트 목록 파악 → 시트별 DataFrame 읽기 →
-    빈 시트 건너뛰기 → 테이블명 결정(단일 시트: 파일명, 다중 시트: 파일명_시트명) →
+    처리 흐름: 시트별 DataFrame 읽기 → 빈 시트 건너뛰기 →
+    테이블명 결정(단일 시트: 파일명, 다중 시트: 파일명_시트명) →
     컬럼명 정제 → DROP/CREATE/INSERT → Rich Catalog 메타데이터 생성 →
     카탈로그 등록 → 처리 이력 기록.
 
@@ -36,111 +130,33 @@ def load_excel(file_path: str, data_category: str = "statistics") -> list[str]:
         file_path: Excel 파일 경로.
         data_category: content_analyzer가 결정한 카테고리 (기본 "statistics").
                        스마트 분류기에서 전달됩니다.
+        only: 적재할 테이블 이름. None이면 전체.
+        refresh_metadata: False이면 카탈로그의 기존 설명과 태그를 유지.
 
     Returns: 성공적으로 생성된 테이블 이름들의 리스트 (실패 시 빈 리스트).
     """
-    path = Path(file_path)
-    base_name = sanitize_table_name(path.stem)
     created_tables = []
-
     try:
-        # XML Spreadsheet 2003 감지 → 전용 파서로 처리
-        fmt = _detect_excel_format(path)
-        if fmt == "xml_spreadsheet":
-            logger.info(f"Detected XML Spreadsheet 2003: {file_path}")
-            sheets = _parse_xml_spreadsheet(file_path)
-            if not sheets:
-                logger.warning(f"No data in XML Spreadsheet: {file_path}")
-                log_file_process(file_path, "excel", "load_to_db", None, "failed", "XML parse empty")
-                return []
-            return _load_sheets(sheets, base_name, file_path, data_category)
-
-        # 일반 Excel: 엔진 자동 선택
-        engine = "xlrd" if fmt == "xls_binary" else "openpyxl"
-        xls = pd.ExcelFile(file_path, engine=engine)
-        sheet_names = xls.sheet_names
-
-        for sheet_name in sheet_names:
-            df = pd.read_excel(xls, sheet_name=sheet_name)
-
-            if df.empty:
-                logger.warning(f"Empty sheet: {sheet_name} in {file_path}")
-                continue
-
-            # 시트가 1개면 파일명, 여러 개면 파일명_시트명
-            if len(sheet_names) == 1:
-                table_name = base_name
-            else:
-                sheet_safe = sanitize_table_name(sheet_name)
-                table_name = f"{base_name}_{sheet_safe}"
-
-            # 컬럼명 정리
-            df.columns = [sanitize_table_name(str(c)) for c in df.columns]
-
-            # DB에 적재
+        for table_name, df in _iter_tables(file_path, only):
             _create_and_load(table_name, df)
-
-            # Rich Catalog 메타데이터 생성
-            try:
-                from watcher.metadata_generator import generate_rich_metadata
-                metadata = generate_rich_metadata(
-                    df=df,
-                    table_name=table_name,
-                    source_file=file_path,
-                    data_category=data_category,
-                )
-            except Exception as meta_err:
-                logger.warning(f"Metadata generation failed for sheet {sheet_name}: {meta_err}")
-                metadata = None
-
-            # 카탈로그 등록 (확장된 메타데이터 포함)
-            columns_info = [
-                {"name": col, "dtype": str(df[col].dtype)}
-                for col in df.columns
-            ]
-            register_kwargs = dict(
-                table_name=table_name,
-                source_file=file_path,
-                file_type="excel",
-                row_count=len(df),
-                column_count=len(df.columns),
-                columns_json=columns_info,
-            )
-            if metadata:
-                register_kwargs.update(
-                    description=metadata.description,
-                    data_category=metadata.data_category,
-                    tags=metadata.tags,
-                    column_descriptions=metadata.column_descriptions,
-                    sample_values=metadata.sample_values,
-                    numeric_ratio=metadata.numeric_ratio,
-                    avg_text_length=metadata.avg_text_length,
-                )
-            register_table(**register_kwargs)
-
+            register_table(**build_catalog_entry(
+                table_name, df, file_path, "excel", data_category, refresh_metadata
+            ))
             created_tables.append(table_name)
-            logger.info(f"Excel sheet loaded: {sheet_name} → {table_name} ({len(df)} rows)")
+            logger.info(f"Excel sheet loaded: {table_name} ({len(df)} rows)")
 
-        log_file_process(
-            file_path, "excel", "load_to_db",
-            ",".join(created_tables) if created_tables else None,
-            "success" if created_tables else "failed",
-            None if created_tables else "All sheets empty",
-        )
+        _log_result(file_path, "load_to_db", created_tables)
 
         if created_tables:
             from notifications.dispatcher import emit_event
-            emit_event("file.loaded", {"tables": created_tables, "count": len(created_tables), "file": path.name})
+            emit_event("file.loaded", {
+                "tables": created_tables, "count": len(created_tables), "file": Path(file_path).name,
+            })
 
         return created_tables
 
     except Exception as e:
-        logger.exception(f"Failed to load Excel: {file_path}")
-        log_file_process(file_path, "excel", "load_to_db", None, "failed", str(e))
-
-        from notifications.dispatcher import emit_event
-        emit_event("file.failed", {"file": path.name, "error": str(e)[:300]})
-
+        _log_failure(file_path, "load_to_db", e)
         return []
 
 
@@ -277,96 +293,6 @@ def _parse_xml_spreadsheet(file_path: str) -> dict[str, pd.DataFrame]:
         sheets[sheet_name] = df
 
     return sheets
-
-
-def _load_sheets(
-    sheets: dict[str, pd.DataFrame],
-    base_name: str,
-    file_path: str,
-    data_category: str,
-) -> list[str]:
-    """
-    파싱된 시트 딕셔너리를 DB에 적재하고 카탈로그에 등록하는 공통 로직.
-
-    load_excel()의 시트 루프와 동일한 처리를 수행합니다.
-    XML Spreadsheet 파서와 일반 Excel 파서가 모두 이 함수를 공유할 수 있습니다.
-
-    Args:
-        sheets: {시트명: DataFrame} 딕셔너리.
-        base_name: sanitized된 기본 테이블명.
-        file_path: 원본 파일 경로.
-        data_category: 데이터 카테고리.
-
-    Returns: 성공적으로 생성된 테이블 이름 리스트.
-    """
-    created_tables = []
-
-    for sheet_name, df in sheets.items():
-        if df.empty:
-            logger.warning(f"Empty sheet: {sheet_name} in {file_path}")
-            continue
-
-        # 테이블명 결정
-        if len(sheets) == 1:
-            table_name = base_name
-        else:
-            sheet_safe = sanitize_table_name(sheet_name)
-            table_name = f"{base_name}_{sheet_safe}"
-
-        # 컬럼명 정리
-        df.columns = [sanitize_table_name(str(c)) for c in df.columns]
-
-        # DB 적재
-        _create_and_load(table_name, df)
-
-        # Rich Catalog 메타데이터 생성
-        try:
-            from watcher.metadata_generator import generate_rich_metadata
-            metadata = generate_rich_metadata(
-                df=df,
-                table_name=table_name,
-                source_file=file_path,
-                data_category=data_category,
-            )
-        except Exception as meta_err:
-            logger.warning(f"Metadata generation failed for sheet {sheet_name}: {meta_err}")
-            metadata = None
-
-        # 카탈로그 등록
-        columns_info = [
-            {"name": col, "dtype": str(df[col].dtype)}
-            for col in df.columns
-        ]
-        register_kwargs = dict(
-            table_name=table_name,
-            source_file=file_path,
-            file_type="excel",
-            row_count=len(df),
-            column_count=len(df.columns),
-            columns_json=columns_info,
-        )
-        if metadata:
-            register_kwargs.update(
-                description=metadata.description,
-                data_category=metadata.data_category,
-                tags=metadata.tags,
-                column_descriptions=metadata.column_descriptions,
-                sample_values=metadata.sample_values,
-                numeric_ratio=metadata.numeric_ratio,
-                avg_text_length=metadata.avg_text_length,
-            )
-        register_table(**register_kwargs)
-
-        created_tables.append(table_name)
-        logger.info(f"Excel sheet loaded: {sheet_name} → {table_name} ({len(df)} rows)")
-
-    log_file_process(
-        file_path, "excel", "load_to_db",
-        ",".join(created_tables) if created_tables else None,
-        "success" if created_tables else "failed",
-        None if created_tables else "All sheets empty",
-    )
-    return created_tables
 
 
 def _create_and_load(table_name: str, df: pd.DataFrame):

@@ -41,7 +41,7 @@ SYSTEM_TABLES = frozenset({
     "users", "catalog_tables", "catalog_documents", "document_chunks", "catalog_images",
     "audit_log", "batch_jobs", "batch_job_history", "approval_requests", "file_process_log",
     "llm_settings", "notification_subscriptions", "notification_log",
-    "file_load_state", "scheduler_state",
+    "file_load_state", "scheduler_state", "chat_sessions", "chat_messages",
     "pii_columns", "pii_access_grants", "privacy_key",
 })
 
@@ -170,7 +170,12 @@ def _sync(cur, table_name: str) -> dict[str, str]:
     _block(cur, table_name)
     cur.execute("SELECT to_regclass(%s)", (f"public.{_quote(table_name)}",))
     if cur.fetchone()[0] is None:
-        _forget(cur, table_name)
+        cur.execute(
+            "SELECT 1 FROM catalog_tables WHERE table_name = %s AND load_status <> 'loaded'",
+            (table_name,),
+        )
+        if not cur.fetchone():  # 등록만 하고 아직 적재하지 않은 테이블이면 컬럼 정보를 유지
+            _forget(cur, table_name)
         return {}
     cur.execute("SELECT 1 FROM catalog_tables WHERE table_name = %s", (table_name,))
     if not cur.fetchone() or not _exists(cur, table_name):
@@ -253,6 +258,29 @@ def _sync(cur, table_name: str) -> dict[str, str]:
     return kinds
 
 
+def record_pending_columns(table_name: str, df):
+    """
+    아직 적재하지 않은 파일의 개인정보 컬럼을 기록.
+
+    AI가 첫 질문의 SQL을 만들 때부터 가려진 컬럼을 알 수 있게 합니다. 적재할 때 다시 검사합니다.
+    """
+    kinds = {
+        str(name): detect_column(name, df.iloc[:, index].dropna())
+        for index, name in enumerate(df.columns)
+    }
+    with get_cursor() as cur:
+        cur.execute(
+            "DELETE FROM pii_columns WHERE table_name = %s AND NOT is_manual", (table_name,)
+        )
+        for name, kind in kinds.items():
+            if kind:
+                cur.execute(
+                    "INSERT INTO pii_columns (table_name, column_name, kind) VALUES (%s, %s, %s) "
+                    "ON CONFLICT DO NOTHING",
+                    (table_name, name, kind),
+                )
+
+
 def _forget(cur, table_name: str):
     """삭제된 테이블의 기록 정리. 나중에 같은 이름의 테이블이 생겨도 열람 승인이 이어지지 않습니다."""
     cur.execute("DELETE FROM pii_columns WHERE table_name = %s", (table_name,))
@@ -304,6 +332,9 @@ def run_admin_sql(sql: str, timeout_ms: Optional[int] = None) -> int:
 
     Returns: 영향받은 행 수.
     """
+    from watcher.loader.on_demand_loader import ensure_loaded
+
+    ensure_loaded(sql)
     with get_cursor() as cur:
         pii = _load_pii(cur)
         lineage = _analyze(cur, sql, pii)
