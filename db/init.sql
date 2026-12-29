@@ -210,7 +210,7 @@ CREATE INDEX IF NOT EXISTS idx_job_history_started ON batch_job_history(started_
 CREATE TABLE IF NOT EXISTS approval_requests (
     id              SERIAL PRIMARY KEY,
     request_type    VARCHAR(50) NOT NULL,
-    -- sql_needs_approval, create_mart, create_batch, delete_batch
+    -- sql_needs_approval, delete_resource, create_job
     title           VARCHAR(500),
     sql_text        TEXT NOT NULL,
     sql_category    VARCHAR(30),

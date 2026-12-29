@@ -24,6 +24,7 @@ import streamlit as st
 
 from auth.user_manager import create_user, list_users, delete_user
 from auth.session import is_admin
+from ui.job_form import render_task_params, render_task_preview
 
 logger = logging.getLogger(__name__)
 
@@ -301,11 +302,11 @@ def _render_audit_tab():
 def _render_jobs_tab():
     """배치 작업 관리 탭."""
     from agent.tools.manage_jobs import (
-        list_jobs, create_job, toggle_job, delete_job, run_job,
+        check_job, list_jobs, create_job, toggle_job, delete_job, run_job,
         get_job_history, get_recent_history,
     )
     from jobs.scheduler import get_status, get_timezone, set_enabled
-    from jobs.tasks import SQL_TYPE, clean_params, list_tasks, load_errors
+    from jobs.tasks import SQL_TYPE, list_tasks, load_errors
     from auth.session import get_current_user
 
     st.caption("배치 작업의 등록·실행·이력을 관리합니다.")
@@ -360,7 +361,7 @@ def _render_jobs_tab():
             if job_type == SQL_TYPE:
                 job_sql = st.text_area("SQL", height=120, placeholder="CREATE TABLE mart_... AS SELECT ...")
             else:
-                job_params = _render_task_params(tasks[job_type], key_suffix)
+                job_params = render_task_params(tasks[job_type], key_suffix)
             job_cron = st.text_input("Cron 표현식", placeholder="0 7 * * *")
             st.caption(
                 f"분 시 일 월 요일 — 시간대 {tz}  \n"
@@ -371,17 +372,14 @@ def _render_jobs_tab():
             submitted = st.form_submit_button("등록", use_container_width=True)
 
         if previewed:
-            _render_task_preview(tasks[job_type], job_params)
+            render_task_preview(tasks[job_type], job_params)
 
         if submitted:
             problem = None
-            if not job_name or not job_cron or (job_type == SQL_TYPE and not job_sql):
-                problem = "작업명, SQL, Cron은 필수입니다." if job_type == SQL_TYPE else "작업명과 Cron은 필수입니다."
-            elif job_type != SQL_TYPE:
-                try:
-                    clean_params(job_type, job_params)
-                except ValueError as e:
-                    problem = str(e)
+            try:
+                check_job(job_name, job_cron, job_type, job_sql, job_params)
+            except ValueError as e:
+                problem = str(e)
             if problem:
                 st.error(problem)
             else:
@@ -400,7 +398,7 @@ def _render_jobs_tab():
                     st.session_state["job_form_version"] = st.session_state.get("job_form_version", 0) + 1
                     st.rerun()
                 else:
-                    st.error("작업 등록 실패 — 중복된 이름이거나 Cron 형식이 잘못되었습니다.")
+                    st.error("작업 등록에 실패했습니다. 로그를 확인해 주세요.")
 
     with col_list:
         st.markdown("### 등록된 작업")
@@ -517,40 +515,6 @@ def _render_jobs_tab():
             st.dataframe(df_display, use_container_width=True, hide_index=True)
     else:
         st.info("실행 이력이 없습니다.")
-
-
-def _render_task_params(task, key_suffix: str) -> dict:
-    """작업의 설정값 입력 항목을 그리고 입력한 값을 반환."""
-    values = {}
-    for param in task.params:
-        options = {"key": f"param_{param.name}_{key_suffix}", "help": param.help or None}
-        if param.choices:
-            values[param.name] = st.selectbox(
-                param.label, param.choices, index=param.choices.index(param.default), **options)
-        elif isinstance(param.default, bool):
-            values[param.name] = st.checkbox(param.label, value=param.default, **options)
-        elif isinstance(param.default, int):
-            values[param.name] = st.number_input(param.label, value=param.default, step=1, **options)
-        else:
-            values[param.name] = st.text_input(param.label, value=param.default, **options)
-    return values
-
-
-def _render_task_preview(task, params: dict):
-    """저장하지 않고 수집 결과의 앞부분만 표시."""
-    from jobs.tasks import clean_params
-
-    try:
-        with st.spinner("가져오는 중..."):
-            rows = task.preview(clean_params(task.name, params))
-    except ValueError as e:
-        st.error(str(e))
-    except Exception as e:
-        logger.exception("Task preview failed")
-        st.error(f"미리보기 실패: {type(e).__name__}")
-    else:
-        st.caption(f"{len(rows)}행 × {len(rows.columns)}컬럼 중 앞부분 (저장되지 않음)")
-        st.dataframe(rows.head(20), use_container_width=True, hide_index=True)
 
 
 def _render_notification_tab():

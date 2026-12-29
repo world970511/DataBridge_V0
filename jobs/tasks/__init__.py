@@ -19,6 +19,7 @@
 import importlib
 import logging
 import pkgutil
+import threading
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
@@ -42,6 +43,7 @@ class Param:
     required: bool = False
     choices: tuple = ()
     help: str = ""
+    multiline: bool = False
 
 
 @dataclass(frozen=True)
@@ -49,6 +51,7 @@ class JobContext:
     """작업 함수에 전달되는 실행 정보."""
     job_name: str
     params: dict
+    description: str = ""
 
     def save(self, rows: pd.DataFrame, table_name: str, mode: str = "append") -> int:
         """수집 시각(collected_at)을 붙여 테이블에 저장하고 행 수를 반환. mode: append | replace"""
@@ -69,6 +72,7 @@ class Task:
 _tasks: dict[str, Task] = {}
 _errors: dict[str, str] = {}
 _loaded = False
+_load_lock = threading.RLock()
 
 
 def task(name: str, label: str, params=(), preview=None, check=None):
@@ -93,15 +97,17 @@ def task(name: str, label: str, params=(), preview=None, check=None):
 def _load():
     """이 폴더의 모듈을 한 번 읽음. 한 파일의 오류가 다른 작업에 영향을 주지 않습니다."""
     global _loaded
-    if _loaded:
-        return
-    _loaded = True
-    for module in pkgutil.iter_modules(__path__):
-        try:
-            importlib.import_module(f"{__name__}.{module.name}")
-        except Exception as e:
-            logger.exception(f"Failed to load job task: {module.name}")
-            _errors[module.name] = str(e)
+    # 같은 시각에 예약된 작업들이 동시에 부르므로, 다 읽을 때까지 기다리게 함
+    with _load_lock:
+        if _loaded:
+            return
+        for module in pkgutil.iter_modules(__path__):
+            try:
+                importlib.import_module(f"{__name__}.{module.name}")
+            except Exception as e:
+                logger.exception(f"Failed to load job task: {module.name}")
+                _errors[module.name] = str(e)
+        _loaded = True
 
 
 def list_tasks() -> list[Task]:
@@ -150,7 +156,7 @@ def clean_params(name: str, params: Optional[dict]) -> dict:
     return result
 
 
-def run_task(name: str, job_name: str, params: Optional[dict]) -> int:
+def run_task(name: str, job_name: str, params: Optional[dict], description: str = "") -> int:
     """작업을 실행하고 처리한 행 수를 반환."""
-    rows = get_task(name).run(JobContext(job_name, clean_params(name, params)))
+    rows = get_task(name).run(JobContext(job_name, clean_params(name, params), description))
     return rows or 0

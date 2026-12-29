@@ -38,6 +38,7 @@ DB 스키마 (init.sql에 이미 존재):
 
 import json
 import logging
+from datetime import datetime
 from typing import Optional
 
 from db.connection import execute_query, execute_command, get_cursor
@@ -45,6 +46,25 @@ from agent._audit import log_action
 from jobs.tasks import SQL_TYPE, clean_params
 
 logger = logging.getLogger(__name__)
+
+
+def check_job(job_name: str, cron_expr: str, job_type: str = SQL_TYPE,
+              sql_text: str = "", params: Optional[dict] = None) -> dict:
+    """
+    등록할 작업의 내용을 검사하고 정리된 설정값을 반환.
+
+    Raises: ValueError — 사용자에게 보여줄 수 있는 메시지.
+    """
+    if not job_name or not job_name.strip():
+        raise ValueError("작업명을 입력해 주세요.")
+    if job_type == SQL_TYPE and not (sql_text or "").strip():
+        raise ValueError("SQL을 입력해 주세요.")
+    if not _validate_cron(cron_expr):
+        raise ValueError("Cron 표현식이 잘못되었거나 실행되는 시각이 없습니다.")
+    cleaned = {} if job_type == SQL_TYPE else clean_params(job_type, params)
+    if get_job_by_name(job_name.strip()):
+        raise ValueError(f"이미 사용 중인 작업명입니다: {job_name.strip()}")
+    return cleaned
 
 
 def create_job(
@@ -71,27 +91,13 @@ def create_job(
     Returns:
         생성된 작업 ID. 실패 시 None.
     """
-    # 기본 검증
-    if not job_name or not job_name.strip():
-        logger.error("Job name is empty")
+    try:
+        params = check_job(job_name, cron_expr, job_type, sql_text, params)
+    except ValueError as e:
+        logger.error(f"Invalid batch job: {e}")
         return None
-
-    if job_type == SQL_TYPE:
-        params = {}
-        if not sql_text or not sql_text.strip():
-            logger.error("SQL text is empty")
-            return None
-    else:
+    if job_type != SQL_TYPE:
         sql_text = ""
-        try:
-            params = clean_params(job_type, params)
-        except ValueError as e:
-            logger.error(f"Invalid job parameters: {e}")
-            return None
-
-    if not _validate_cron(cron_expr):
-        logger.error(f"Invalid cron expression: {cron_expr}")
-        return None
 
     try:
         with get_cursor(dict_cursor=True) as cur:
@@ -399,7 +405,7 @@ def get_recent_history(limit: int = 50) -> list[dict]:
 
 def _validate_cron(cron_expr: str) -> bool:
     """
-    cron 표현식의 기본 형식을 검증.
+    cron 표현식의 형식과 실제로 실행되는 시각이 있는지 검증.
 
     5개 필드(분 시 일 월 요일)를 기대합니다.
     각 필드는 숫자, *, /, -, , 를 허용합니다.
@@ -424,4 +430,5 @@ def _validate_cron(cron_expr: str) -> bool:
         if not cron_field_re.match(part):
             return False
 
-    return True
+    from jobs.schedule import next_runs
+    return bool(next_runs(cron_expr, datetime.now()))

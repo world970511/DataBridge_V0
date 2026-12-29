@@ -6,9 +6,12 @@
 """
 
 import json
+import subprocess
+import sys
 import threading
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from unittest.mock import patch
 
 import pandas as pd
@@ -76,6 +79,24 @@ class TestRegistry:
 
             assert tasks.run_task("sample", "my_job", {}) == 7
         assert seen == {"count": 3, "name": "my_job"}
+
+    def test_concurrent_first_use(self):
+        """같은 시각에 예약된 작업들이 동시에 시작해도 모두 작업 목록을 찾습니다."""
+        code = (
+            "import threading\n"
+            "from jobs.tasks import get_task\n"
+            "names = ['web_fetch', 'mart_refresh'] * 8\n"
+            "gate, failed = threading.Barrier(len(names)), []\n"
+            "def use(name):\n"
+            "    gate.wait()\n"
+            "    try: get_task(name)\n"
+            "    except Exception as e: failed.append(str(e))\n"
+            "threads = [threading.Thread(target=use, args=(n,)) for n in names]\n"
+            "[t.start() for t in threads]; [t.join() for t in threads]\n"
+            "assert not failed, failed\n"
+        )
+        root = Path(__file__).parent.parent
+        subprocess.run([sys.executable, "-c", code], cwd=root, check=True, timeout=60)
 
     def test_duplicate_name_is_rejected(self):
         for name in ("sql", "web_fetch"):

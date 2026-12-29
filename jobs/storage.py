@@ -129,6 +129,29 @@ def check_table_name(table_name: str):
         raise ValueError("테이블 이름이 너무 깁니다 (한글 21자, 영문 63자 이하).")
 
 
+def check_writable(table_name: str):
+    """이미 있는 테이블인데 배치 수집으로 만든 것이 아니면 ValueError."""
+    with get_cursor() as cur:
+        _find_table(cur, table_name)
+
+
+def _find_table(cur, table_name: str) -> Optional[int]:
+    """배치 수집으로 만든 테이블의 oid. 없으면 None, 다른 용도의 테이블이면 ValueError."""
+    cur.execute(
+        "SELECT c.oid, obj_description(c.oid, 'pg_class') FROM pg_class c "
+        "WHERE c.relnamespace = 'public'::regnamespace AND c.relname = %s",
+        (table_name,),
+    )
+    found = cur.fetchone()
+    if not found:
+        return None
+    if found[1] != _OWNER_MARK:
+        raise ValueError(
+            f"'{table_name}'은(는) 배치 수집으로 만든 테이블이 아니어서 저장할 수 없습니다. 다른 이름을 사용해 주세요."
+        )
+    return found[0]
+
+
 def save_rows(rows: pd.DataFrame, table_name: str, job_name: str, mode: str = "append") -> int:
     """
     수집한 행을 저장하고 카탈로그에 등록.
@@ -195,26 +218,17 @@ def _prepare_table(cur, table_name: str, rows: pd.DataFrame) -> dict[str, str]:
     empty = {name for name in rows.columns if rows[name].isna().all()}
     incoming = {name: type_ for name, type_ in df_to_pg_types(rows) if name not in empty}
 
-    cur.execute(
-        "SELECT c.oid, obj_description(c.oid, 'pg_class') FROM pg_class c "
-        "WHERE c.relnamespace = 'public'::regnamespace AND c.relname = %s",
-        (table_name,),
-    )
-    found = cur.fetchone()
-    if not found:
+    oid = _find_table(cur, table_name)
+    if oid is None:
         definitions = ", ".join(f'"{name}" {type_}' for name, type_ in incoming.items())
         cur.execute(f'CREATE TABLE "{table_name}" ({definitions})')
         cur.execute(f'COMMENT ON TABLE "{table_name}" IS %s', (_OWNER_MARK,))
         return incoming
-    if found[1] != _OWNER_MARK:
-        raise ValueError(
-            f"'{table_name}'은(는) 배치 수집으로 만든 테이블이 아니어서 저장할 수 없습니다. 다른 이름을 사용해 주세요."
-        )
 
     cur.execute(
         "SELECT attname, upper(format_type(atttypid, atttypmod)) FROM pg_attribute "
         "WHERE attrelid = %s AND attnum > 0 AND NOT attisdropped ORDER BY attnum",
-        (found[0],),
+        (oid,),
     )
     current = {
         name: "TIMESTAMPTZ" if type_ == "TIMESTAMP WITH TIME ZONE" else type_

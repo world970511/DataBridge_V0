@@ -57,7 +57,7 @@ def execute_job(job_id: int, force: bool = False) -> dict:
     # 작업 정보 조회
     try:
         rows = execute_query(
-            "SELECT id, job_name, job_type, params, sql_text, is_active FROM batch_jobs WHERE id = %s",
+            "SELECT id, job_name, description, job_type, params, sql_text, is_active FROM batch_jobs WHERE id = %s",
             (job_id,),
         )
     except Exception as e:
@@ -108,7 +108,7 @@ def _execute_task(job: dict, history_id: Optional[int]) -> dict:
     """jobs/tasks/에 등록된 작업을 실행."""
     start_time = time.time()
     try:
-        rows = run_task(job["job_type"], job["job_name"], job["params"])
+        rows = run_task(job["job_type"], job["job_name"], job["params"], job.get("description") or "")
         return _succeed(job, history_id, rows, time.time() - start_time)
     except Exception as e:
         logger.debug("Task failed", exc_info=True)
