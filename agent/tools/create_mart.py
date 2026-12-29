@@ -12,14 +12,14 @@ CREATE TABLE AS SELECT 방식으로 생성합니다.
     1. 스키마 로드: 카탈로그에서 기존 테이블 구조 조회
     2. SQL 생성: LLM이 CREATE TABLE AS SELECT SQL 생성
     3. SQL 검증: 마트용 SQL 검증 (CREATE TABLE ... AS SELECT만 허용)
-    4. 실행: execute_write()로 즉시 실행 (AUTO_ALLOWED)
+    4. 실행: 조회 전용 계정으로 즉시 실행 (개인정보는 가려진 상태로 저장)
     5. 카탈로그 등록: 생성된 마트 테이블을 카탈로그에 자동 등록
     6. 결과 반환: 마트 이름, 행 수, 컬럼 정보 등
 
 의존 모듈:
     - agent._llm: generate() — LLM 호출
     - agent._audit: log_action() — 감사 로그
-    - agent.tools.query_db: execute_write(), execute_select() — SQL 실행
+    - privacy.store: build_mart() — SQL 실행
     - agent.tools.list_tables: get_all_tables_summary() — 스키마 정보
     - catalog.catalog: register_table() — 카탈로그 등록
     - config.settings: get_settings() — mart_prefix 등 설정
@@ -42,7 +42,8 @@ from typing import Optional
 
 from agent._llm import generate
 from agent._audit import log_action
-from agent.tools.query_db import execute_write, execute_select
+from privacy.detector import mask_rows
+from privacy.store import build_mart, get_mask_key
 from agent.tools.list_tables import get_all_tables_summary
 from config.settings import get_settings
 
@@ -85,7 +86,7 @@ def create_mart(
     1. 카탈로그에서 기존 테이블 스키마 로드
     2. LLM으로 CREATE TABLE AS SELECT SQL 생성
     3. SQL 코드블록에서 추출 및 검증
-    4. execute_write()로 실행
+    4. 조회 전용 계정으로 실행 (개인정보는 가려진 상태로 저장)
     5. 생성된 마트를 카탈로그에 등록
     6. 결과 반환
 
@@ -407,9 +408,9 @@ def _inspect_mart_table(mart_name: str) -> tuple[int, int, list[dict]]:
 
     try:
         # 행 수 조회
-        count_result = execute_select(f'SELECT COUNT(*) AS cnt FROM "{mart_name}"')
-        if count_result["success"] and count_result["data"]:
-            row_count = count_result["data"][0].get("cnt", 0)
+        # 카탈로그 등록 전이라 조회 계정에는 아직 권한이 없음
+        from db.connection import execute_query
+        row_count = execute_query(f'SELECT COUNT(*) AS cnt FROM "{mart_name}"')[0]["cnt"]
     except Exception as e:
         logger.warning(f"Failed to count rows in mart {mart_name}: {e}")
 
@@ -452,7 +453,7 @@ def _execute_mart_sql(sql: str, mart_name: str) -> dict:
     """
     마트 SQL 실행 — 외부 테이블 자동 감지 및 라우팅.
 
-    내부 테이블만 참조하면 기존 execute_write()로 실행.
+    내부 테이블만 참조하면 가린 데이터로 마트를 생성.
     외부 테이블을 참조하면 SELECT 부분을 외부 DB에서 실행한 뒤
     결과를 내부 DB에 테이블로 생성.
     """
@@ -461,7 +462,7 @@ def _execute_mart_sql(sql: str, mart_name: str) -> dict:
     target = _detect_query_target(sql)
 
     if target == "internal":
-        return execute_write(sql)
+        return _build_internal_mart(sql, mart_name)
 
     if target == "mixed":
         return {
@@ -475,7 +476,18 @@ def _execute_mart_sql(sql: str, mart_name: str) -> dict:
         db_name = target.split(":", 1)[1]
         return _create_mart_from_external(sql, mart_name, db_name)
 
-    return execute_write(sql)
+    return _build_internal_mart(sql, mart_name)
+
+
+def _build_internal_mart(sql: str, mart_name: str) -> dict:
+    """내부 테이블로 마트를 만들고 execute_write()와 같은 형식의 결과를 반환."""
+    timeout_ms = get_settings().agent.query_timeout * 1000
+    try:
+        affected = build_mart(sql, mart_name, timeout_ms)
+        return {"success": True, "rows_affected": affected, "error": None, "sql": sql}
+    except Exception as e:
+        logger.error(f"Mart build failed: {str(e).strip()}")
+        return {"success": False, "rows_affected": 0, "error": str(e).strip(), "sql": sql}
 
 
 def _create_mart_from_external(sql: str, mart_name: str, db_name: str) -> dict:
@@ -517,7 +529,7 @@ def _create_mart_from_external(sql: str, mart_name: str, db_name: str) -> dict:
             "sql": sql,
         }
 
-    data = result["data"]
+    data = mask_rows(result["data"], get_mask_key())
     if not data:
         return {
             "success": False,

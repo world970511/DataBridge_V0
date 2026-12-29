@@ -91,6 +91,10 @@ def execute_job(job_id: int) -> dict:
             cur.execute(sql_text)
             rows_affected = cur.rowcount if cur.rowcount >= 0 else 0
 
+        # 바뀐 내용의 개인정보를 다시 검사하고 가린 사본을 갱신
+        from privacy.store import sync_tables_in_sql
+        sync_tables_in_sql(sql_text)
+
         elapsed = time.time() - start_time
 
         # 성공 기록

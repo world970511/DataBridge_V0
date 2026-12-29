@@ -27,8 +27,12 @@ SQL SELECT 쿼리 검증 및 안전 실행 도구.
 import logging
 import re
 
+from psycopg2.errors import InsufficientPrivilege
+
 from config.settings import get_settings
-from db.connection import get_cursor, execute_command
+from db.connection import execute_command
+from privacy.detector import mask_rows
+from privacy.store import get_mask_key, reader_cursor, sync_tables_in_sql, writer_execute
 
 logger = logging.getLogger(__name__)
 
@@ -165,6 +169,8 @@ def _execute_external_select(sql: str, db_name: str) -> dict:
 
     result = plugin.execute_query(sql, max_rows=max_rows, timeout=timeout)
     if result["success"]:
+        # 외부 DB에는 가린 사본이 없으므로 결과에서 탐지하여 가림
+        result["data"] = mask_rows(result["data"], get_mask_key())
         logger.info(
             f"External SELECT ({db_name}): {result['row_count']} rows, "
             f"truncated={result['truncated']}"
@@ -240,10 +246,8 @@ def execute_select(sql: str) -> dict:
     timeout_ms = settings.agent.query_timeout * 1000  # 초 → 밀리초
 
     try:
-        with get_cursor(dict_cursor=True) as cur:
-            # PostgreSQL statement_timeout 설정 (밀리초 단위)
-            cur.execute(f"SET statement_timeout = {timeout_ms}")
-
+        # 원본 개인정보와 시스템 테이블에 권한이 없는 계정으로 실행
+        with reader_cursor(timeout_ms) as cur:
             cur.execute(sql)
 
             # max_rows + 1개를 가져와서 초과 여부 판별
@@ -270,6 +274,17 @@ def execute_select(sql: str) -> dict:
                 "sql": sql,
             }
 
+    except InsufficientPrivilege as e:
+        logger.warning(f"SELECT denied: {str(e).strip()}")
+        return {
+            "success": False,
+            "data": [],
+            "row_count": 0,
+            "truncated": False,
+            "error": "조회 권한이 없는 테이블입니다.",
+            "sql": sql,
+        }
+
     except Exception as e:
         error_msg = str(e).strip()
         logger.error(f"SELECT execution failed: {error_msg}")
@@ -285,11 +300,10 @@ def execute_select(sql: str) -> dict:
 
 def execute_write(sql: str) -> dict:
     """
-    승인 없이 실행할 수 있는 쓰기 SQL(CREATE, INSERT)을 실행.
+    관리자가 등록한 쓰기 SQL(배치 작업)을 관리자 계정으로 실행.
 
-    이 함수는 위험도를 검사하지 않습니다. 호출 전에 classify_sql()의 AUTO_ALLOWED
-    판정이나 마트 SQL 검증을 통과한 SQL만 전달해야 합니다.
-    승인이 필요한 SQL은 approval_manager.execute_approved()가 실행합니다.
+    이 함수는 위험도를 검사하지 않습니다. AI가 만든 SQL에는 execute_auto_write()를
+    사용해야 하며, 승인이 필요한 SQL은 approval_manager.execute_approved()가 실행합니다.
 
     SELECT 쿼리는 execute_select()를 사용해야 하며, 이 함수는 거부합니다.
     주석과 다중 문장도 차단합니다.
@@ -322,6 +336,7 @@ def execute_write(sql: str) -> dict:
 
     try:
         affected = execute_command(sql)
+        sync_tables_in_sql(sql)
         logger.info(f"Write SQL executed: {affected} rows affected")
         return {
             "success": True,
@@ -338,3 +353,34 @@ def execute_write(sql: str) -> dict:
             "error": error_msg,
             "sql": sql,
         }
+
+
+def execute_auto_write(sql: str) -> dict:
+    """
+    AI가 만든 INSERT/CREATE TABLE을 승인 없이 실행.
+
+    개인정보가 있는 테이블과 시스템 테이블에 권한이 없는 계정을 사용합니다.
+    권한이 부족하면 실행하지 않고 needs_approval=True를 반환합니다.
+
+    Returns: execute_write()와 같은 형식에 "needs_approval"을 더한 딕셔너리.
+    """
+    result = {
+        "success": False, "rows_affected": 0, "error": None, "sql": sql, "needs_approval": False,
+    }
+    if not re.match(r"\s*(INSERT\s+INTO|CREATE\s+TABLE)\b", sql, re.IGNORECASE):
+        return {**result, "needs_approval": True, "error": "INSERT, CREATE TABLE 이외의 문"}
+
+    timeout_ms = get_settings().agent.query_timeout * 1000
+    try:
+        affected = writer_execute(sql, timeout_ms)
+        logger.info(f"Auto-allowed SQL executed: {affected} rows affected")
+        return {**result, "success": True, "rows_affected": affected}
+    except InsufficientPrivilege as e:
+        logger.info(f"Auto-allowed SQL needs approval: {str(e).strip()}")
+        return {
+            **result, "needs_approval": True,
+            "error": "개인정보가 있거나 직접 수정할 수 없는 테이블을 사용함",
+        }
+    except Exception as e:
+        logger.error(f"Auto-allowed SQL failed: {str(e).strip()}")
+        return {**result, "error": str(e).strip()}

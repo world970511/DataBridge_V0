@@ -35,6 +35,7 @@ import logging
 from typing import Optional
 
 from db.connection import get_cursor
+from privacy.detector import mask_text
 
 logger = logging.getLogger(__name__)
 
@@ -88,9 +89,9 @@ def log_action(
                 (
                     action_type,
                     user_id,
-                    query_text,
-                    sql_generated,
-                    result_summary,
+                    mask_text(query_text),
+                    mask_text(sql_generated),
+                    mask_text(result_summary),
                     status,
                     metadata_json,
                 ),

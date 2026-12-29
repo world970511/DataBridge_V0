@@ -8,6 +8,7 @@ db/init.sql은 PostgreSQL 볼륨이 비어 있을 때만 실행되므로, 이미
 import logging
 
 from db.connection import get_cursor
+from privacy.store import ensure_privacy_schema
 
 logger = logging.getLogger(__name__)
 
@@ -32,8 +33,9 @@ INSERT INTO scheduler_state (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
 
 
 def ensure_runtime_schema():
-    """누락된 테이블을 생성. 여러 번 호출하거나 여러 프로세스가 동시에 호출해도 안전합니다."""
+    """누락된 테이블과 개인정보 보호용 계정을 생성. 여러 번 호출하거나 여러 프로세스가 동시에 호출해도 안전합니다."""
     with get_cursor() as cur:
         cur.execute("SELECT pg_advisory_xact_lock(%s)", (_LOCK_KEY,))
         cur.execute(_DDL)
+        ensure_privacy_schema(cur)
     logger.info("Runtime schema ensured")

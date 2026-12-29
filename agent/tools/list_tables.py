@@ -35,6 +35,7 @@ import logging
 from typing import Optional
 
 from catalog.catalog import list_tables, get_table_info
+from privacy.store import get_pii_columns
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +68,12 @@ def get_all_tables_summary() -> str:
     if not tables:
         return "No tables registered."
 
+    try:
+        pii_columns = get_pii_columns()
+    except Exception as e:
+        logger.error(f"Failed to load masked column info: {e}")
+        pii_columns = {}
+
     lines = ["## Available Tables\n"]
 
     for idx, table in enumerate(tables, 1):
@@ -95,7 +102,7 @@ def get_all_tables_summary() -> str:
 
         # Column info (with descriptions if available)
         columns_text = _format_columns_rich(
-            table.get("columns_json"), column_descs
+            table.get("columns_json"), column_descs, pii_columns.get(table_name)
         )
         lines.append(f"Columns: {columns_text}")
         lines.append("")  # 빈 줄 구분
@@ -141,7 +148,7 @@ def get_table_tags() -> dict:
         return {}
 
 
-def _format_columns_rich(columns_json, column_descriptions=None) -> str:
+def _format_columns_rich(columns_json, column_descriptions=None, masked_columns=None) -> str:
     """
     컬럼 정보를 Rich Catalog 설명과 함께 포맷팅.
 
@@ -153,6 +160,7 @@ def _format_columns_rich(columns_json, column_descriptions=None) -> str:
                       {"name": "컬럼명", "type": "데이터타입"} 형태를 기대합니다.
         column_descriptions: 컬럼별 설명 딕셔너리 또는 JSON 문자열.
                              {"컬럼명": "설명", ...} 형태.
+        masked_columns: 가림 처리된 컬럼명 모음. 해당 컬럼에 [MASKED]를 표시합니다.
 
     Returns:
         "id(BIGINT), name(TEXT) - 제품명, ..." 형식의 문자열.
@@ -184,6 +192,8 @@ def _format_columns_rich(columns_json, column_descriptions=None) -> str:
         for col in columns_json:
             col_name = col.get("name", col.get("column", "?"))
             col_type = col.get("type", col.get("dtype", "?"))
+            if masked_columns and col_name in masked_columns:
+                col_type = "text [MASKED]"
 
             desc = col_descs.get(col_name)
             if desc:

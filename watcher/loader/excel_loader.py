@@ -14,6 +14,7 @@ import pandas as pd
 from db.connection import get_connection
 from catalog.catalog import register_table
 from watcher.loader._utils import (
+    check_table_name,
     sanitize_table_name,
     log_file_process,
     df_to_pg_types,
@@ -375,6 +376,7 @@ def _create_and_load(table_name: str, df: pd.DataFrame):
     df_to_pg_types()로 pandas dtype을 PostgreSQL 타입으로 매핑하여 DDL을 생성하고,
     DataFrame의 각 행을 executemany()로 일괄 삽입합니다. NaN 값은 None으로 변환됩니다.
     """
+    check_table_name(table_name)
     col_defs = df_to_pg_types(df)
 
     create_sql = f"""

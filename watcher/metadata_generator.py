@@ -104,17 +104,20 @@ def generate_rich_metadata(
         extract_sample_values,
     )
 
+    # 샘플 값은 카탈로그와 LLM 프롬프트에 들어가므로 개인정보를 먼저 가림
+    masked_df = _mask_dataframe(df, table_name)
+
     # 순수 계산 메트릭 (항상 성공)
     n_ratio = compute_numeric_ratio(df)
     avg_tl = compute_avg_text_length(df)
-    samples = extract_sample_values(df)
+    samples = extract_sample_values(masked_df)
 
     # 규칙 기반 description + tags (즉시, LLM 없음)
     description = _generate_rule_description(df, table_name, source_file, data_category)
     tags = _generate_rule_tags(df, table_name, source_file)
 
     # LLM 보강 큐에 등록 (백그라운드에서 나중에 처리)
-    _enqueue_llm_enrich(df, table_name, source_file)
+    _enqueue_llm_enrich(masked_df, table_name, source_file)
 
     logger.info(
         f"Rule-based metadata for {table_name}: "
@@ -130,6 +133,26 @@ def generate_rich_metadata(
         numeric_ratio=n_ratio,
         avg_text_length=avg_tl,
     )
+
+
+def _mask_dataframe(df: pd.DataFrame, table_name: str) -> pd.DataFrame:
+    """개인정보 컬럼의 값을 종류 이름으로 바꾼 사본을 반환. 이전에 가린 컬럼은 계속 가립니다."""
+    from privacy.detector import detect_column, mask_value
+    from privacy.store import get_pii_columns
+
+    try:
+        known = get_pii_columns(table_name).get(table_name, {})
+    except Exception as e:
+        logger.warning(f"Failed to load masked columns of {table_name}: {e}")
+        known = {}
+
+    masked = df.copy()
+    for index, column in enumerate(df.columns):
+        values = [None if pd.isna(v) else v for v in df.iloc[:, index]]
+        kind = known.get(str(column)) or detect_column(column, values)
+        if kind:
+            masked.isetitem(index, [mask_value(kind, v) for v in values])
+    return masked
 
 
 def _generate_rule_description(

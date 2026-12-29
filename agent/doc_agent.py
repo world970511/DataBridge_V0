@@ -26,6 +26,7 @@ from pathlib import Path
 
 from agent._llm import generate
 from agent._audit import log_action
+from privacy.detector import mask_text
 from agent.tools.search_docs import search, format_search_results
 
 logger = logging.getLogger(__name__)
@@ -150,6 +151,9 @@ def process(question: str, n_results: int = 5) -> dict:
         else:
             logger.warning("No cached chunks found, falling back to summary text")
             context_text = format_search_results(results)
+
+    # 문서 속 주민번호, 카드번호, 전화번호, 이메일은 LLM과 화면에 전달하기 전에 가림
+    context_text = mask_text(context_text)
 
     # 6. LLM으로 RAG 응답 생성
     rag_prompt = (

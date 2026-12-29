@@ -208,7 +208,7 @@ class TestSqlAgentProcessApproval:
         assert result["sql_category"] == SqlCategory.NEEDS_APPROVAL.value
         assert result["approval_id"] == 99
 
-    @patch("agent.sql_agent.execute_write")
+    @patch("agent.sql_agent.execute_auto_write")
     @patch("agent.sql_agent.create_request")
     @patch("agent.sql_agent.generate")
     @patch("agent.sql_agent.get_all_tables_summary")
@@ -260,7 +260,7 @@ class TestSqlAgentProcessForbidden:
 class TestSqlAgentProcessAutoAllowed:
     """process() — AUTO_ALLOWED SQL 분기 테스트."""
 
-    @patch("agent.sql_agent.execute_write")
+    @patch("agent.sql_agent.execute_auto_write")
     @patch("agent.sql_agent.generate")
     @patch("agent.sql_agent.get_all_tables_summary")
     @patch("agent.sql_agent.log_action")
