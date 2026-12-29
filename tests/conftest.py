@@ -64,6 +64,22 @@ def reset_singletons():
     yield
 
 
+@pytest.fixture(scope="session")
+def runtime_schema():
+    """앱이 기동할 때 만드는 테이블과 계정을 준비. DB에 연결할 수 없으면 건너뜁니다."""
+    from db.connection import check_connection
+    from db.runtime_schema import ensure_runtime_schema
+    if check_connection():
+        ensure_runtime_schema()
+
+
+@pytest.fixture(autouse=True)
+def _prepare_integration(request):
+    """통합 테스트는 앱 기동 후와 같은 스키마에서 실행합니다."""
+    if request.node.get_closest_marker("integration"):
+        request.getfixturevalue("runtime_schema")
+
+
 # ============================================
 # 카탈로그 샘플 데이터
 # ============================================

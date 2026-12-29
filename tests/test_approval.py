@@ -251,8 +251,9 @@ class TestExecuteApproved:
 
     @patch("approval.approval_manager._log_action")
     @patch("approval.approval_manager.execute_command")
+    @patch("privacy.store.run_admin_sql")
     @patch("approval.approval_manager.execute_query")
-    def test_execute_approved_success(self, mock_query, mock_cmd, mock_log):
+    def test_execute_approved_success(self, mock_query, mock_run, mock_cmd, mock_log):
         """승인된 SQL 실행 성공."""
         mock_query.return_value = [{
             "id": 42,
@@ -260,9 +261,10 @@ class TestExecuteApproved:
             "status": "approved",
             "requested_by": "kim",
         }]
-        mock_cmd.return_value = 100  # 100행 삭제
+        mock_run.return_value = 100  # 100행 삭제
 
         result = execute_approved(42)
+        mock_run.assert_called_once_with("DELETE FROM old_data WHERE year < 2020")
         assert result["success"] is True
         assert result["rows_affected"] == 100
 

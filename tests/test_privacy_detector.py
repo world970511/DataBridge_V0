@@ -75,3 +75,45 @@ def test_llm_prompt_and_samples_have_no_personal_data():
     assert "김민수" not in prompt and "1234" not in prompt and "서울" not in prompt
     assert "금액=1000" in prompt
     assert df.loc[0, "고객명"] == "김민수"
+
+
+@pytest.mark.unit
+class TestLookalikes:
+    """개인정보와 모양이 비슷한 값과, 형식이 깨진 개인정보를 구분합니다."""
+
+    # 유효한 EAN-13. 880(한국) 바코드는 생년월일 자리까지 주민등록번호와 겹칩니다.
+    BARCODES = ["8801043014809", "8801043014816", "8801062001231", "8801056002343", "8809123004564"]
+
+    def _valid(self, code):
+        total = sum(int(c) * (3 if i % 2 else 1) for i, c in enumerate(code[:12]))
+        return code[:12] + str(-total % 10)
+
+    def test_barcodes_are_not_personal_data(self):
+        codes = [self._valid(code) for code in self.BARCODES]
+        assert detect_column("코드", codes) is None
+        assert detect_column("코드", [int(code) for code in codes]) is None
+        assert detect_column("바코드", codes[:1]) is None
+
+    def test_few_or_mixed_numbers_stay_masked(self):
+        codes = [self._valid(code) for code in self.BARCODES]
+        assert detect_column("코드", codes[:2]) == "rrn"
+        assert detect_column("코드", codes + ["9001011234567"]) == "rrn"
+        assert detect_column("주민번호", codes) == "rrn"
+
+    def test_hash_and_uuid_are_not_personal_data(self):
+        assert detect_column("키", [
+            "936824c0191953647ec609b4f49bc964", "dd03de08bfdff4d8ab01117276564cc7",
+            "a1b2c3d4-0101-4234-8567-010123456789",
+        ]) is None
+
+    def test_number_inside_words_is_detected(self):
+        assert detect_column("비고", ["TEL01012345678", "전화010-1234-5678로"]) == "text"
+
+    def test_numbers_without_leading_zero(self):
+        assert detect_column("번호", [1012345678, 1098765432]) == "phone"
+        assert detect_column("번호", [501013234567, 9001011234567]) == "rrn"
+        assert mask_value("rrn", 501013234567, KEY) == mask_value("rrn", "050101-3234567", KEY)
+
+    def test_amounts_are_not_phone_numbers(self):
+        assert detect_column("금액", [1012345678, 35000, 1200000]) is None
+        assert detect_column("일련번호", [1000000001, 1000000002]) is None

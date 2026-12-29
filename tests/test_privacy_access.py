@@ -33,7 +33,7 @@ def tables(tmp_path):
 
     def clean():
         from catalog.catalog import remove_table
-        for name in (TABLE, SALES, "test_copy", "mart_test"):
+        for name in (TABLE, SALES, "test_copy", "mart_test", "test_renamed"):
             execute_command(f'DROP TABLE IF EXISTS "{name}" CASCADE')
             remove_table(name)
         execute_command("DELETE FROM pii_access_grants WHERE username LIKE 'test\\_%%'", ())
@@ -315,3 +315,135 @@ class TestSync:
         ddl = Path("db/init.sql").read_text(encoding="utf-8") + runtime_schema._DDL + store._DDL
         ddl = re.sub(r"^\s*--.*$", "", ddl, flags=re.MULTILINE)
         assert set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)", ddl)) == store.SYSTEM_TABLES
+
+
+class TestPersonalDataMoves:
+    """배치와 승인된 SQL이 개인정보를 다른 컬럼으로 옮겨도 AI에는 가린 값만 보입니다."""
+
+    MART = f"CREATE TABLE mart_test AS SELECT 고객명 AS c1, 지역, SUM(금액) AS total FROM {TABLE} GROUP BY 고객명, 지역"
+
+    def _register(self, name):
+        from agent.tools.create_mart import _inspect_mart_table
+        from catalog.catalog import register_table
+        rows, count, columns = _inspect_mart_table(name)
+        register_table(name, f"mart:{name}", "mart", rows, count, columns)
+
+    def _run_batch(self, sql):
+        from db.connection import execute_command, execute_query
+        from jobs.executor import execute_job
+        job_id = execute_query(
+            "INSERT INTO batch_jobs (job_name, sql_text, cron_expr) VALUES ('test_job', %s, '0 7 * * *') "
+            "RETURNING id", (sql,),
+        )[0]["id"]
+        try:
+            result = execute_job(job_id)
+        finally:
+            execute_command("DELETE FROM batch_job_history WHERE job_id = %s", (job_id,))
+            execute_command("DELETE FROM batch_jobs WHERE id = %s", (job_id,))
+        assert result["success"], result["message"]
+
+    def _run_approved(self, sql):
+        from approval.approval_manager import approve_request, create_request, execute_approved
+        request_id = create_request(sql, "t", "test_user")
+        approve_request(request_id, "test_admin")
+        result = execute_approved(request_id)
+        assert result["success"], result["message"]
+
+    def test_batch_refresh_keeps_mart_masked(self):
+        from agent.tools.create_mart import _execute_mart_sql
+        assert _execute_mart_sql(self.MART, "mart_test")["success"]
+        self._register("mart_test")
+        query = "SELECT c1, 지역, total FROM mart_test ORDER BY c1"
+        before = _select(query)["data"]
+
+        for _ in range(2):
+            self._run_batch(f"DROP TABLE IF EXISTS mart_test; {self.MART}")
+            # 가린 데이터로 만든 마트와 표식과 집계까지 같음
+            assert _select(query)["data"] == before
+
+    def test_new_batch_mart_is_masked_when_registered(self):
+        self._run_batch(self.MART)
+        assert _select("SELECT * FROM mart_test")["success"] is False
+        self._register("mart_test")
+        rows = _select("SELECT * FROM mart_test")["data"]
+        assert len(rows) == 2
+        _assert_no_secret(rows)
+
+    def test_batch_reads_original_values(self):
+        """조건은 원본 값으로 비교하므로 기존 배치의 집계 결과가 달라지지 않습니다."""
+        self._run_batch(
+            f"CREATE TABLE mart_test AS SELECT 지역, COUNT(*) AS n FROM {TABLE} "
+            "WHERE 고객명 = '김민수' GROUP BY 지역"
+        )
+        self._register("mart_test")
+        assert _select("SELECT * FROM mart_test")["data"] == [{"지역": "서울", "n": 2}]
+
+    @pytest.mark.parametrize("sql", [
+        f"INSERT INTO {SALES} SELECT 고객명, 금액 FROM {TABLE}",
+        f"UPDATE {SALES} SET product = (SELECT 고객명 || '님' FROM {TABLE} LIMIT 1)",
+        f"DO $$ BEGIN INSERT INTO {SALES} SELECT 고객명, 1 FROM {TABLE}; END $$",
+    ])
+    def test_approved_write_masks_receiving_column(self, sql):
+        self._run_approved(sql)
+        result = _select(f"SELECT * FROM {SALES}")
+        assert result["success"]
+        _assert_no_secret(result["data"])
+
+    def test_renamed_column_stays_masked(self):
+        self._run_approved(f"ALTER TABLE {TABLE} RENAME COLUMN 고객명 TO c1")
+        result = _select(f"SELECT c1, 지역 FROM {TABLE}")
+        assert result["success"]
+        _assert_no_secret(result["data"])
+
+    def test_view_does_not_hide_origin(self):
+        self._run_approved(f"CREATE VIEW test_view AS SELECT 고객명 AS who FROM {TABLE}")
+        try:
+            self._run_batch("CREATE TABLE mart_test AS SELECT who AS c1 FROM test_view")
+            self._register("mart_test")
+            _assert_no_secret(_select("SELECT * FROM mart_test")["data"])
+        finally:
+            self._run_approved("DROP VIEW test_view")
+
+    def test_function_does_not_hide_origin(self):
+        self._run_approved(
+            f"CREATE FUNCTION test_lookup() RETURNS text LANGUAGE sql AS 'SELECT max(고객명) FROM {TABLE}'"
+        )
+        try:
+            self._run_batch(f"INSERT INTO {SALES} SELECT test_lookup(), 1")
+            _assert_no_secret(_select(f"SELECT * FROM {SALES}")["data"])
+        finally:
+            self._run_approved("DROP FUNCTION test_lookup")
+
+    def test_intermediate_table_does_not_hide_origin(self):
+        """등록하지 않은 중간 테이블을 거쳐 따로 실행해도 추적합니다."""
+        self._run_batch(f"CREATE TABLE test_copy AS SELECT 고객명 AS a FROM {TABLE}")
+        self._run_batch("CREATE TABLE mart_test AS SELECT a AS c1 FROM test_copy")
+        self._register("mart_test")
+        _assert_no_secret(_select("SELECT * FROM mart_test")["data"])
+
+    def test_admin_can_unmask_receiving_column(self):
+        from privacy.store import set_column_kind
+        insert = f"INSERT INTO {SALES} SELECT 지역 || left(고객명, 1), 1 FROM {TABLE}"
+        self._run_approved(insert)
+        assert _select(f"SELECT product FROM {SALES}")["data"][0]["product"].startswith("[이름 ")
+        set_column_kind(SALES, "product", "none", "test_admin")
+        self._run_approved(insert)
+        products = {row["product"] for row in _select(f"SELECT product FROM {SALES}")["data"]}
+        assert products == {"A", "B", "서울김", "부산이"}
+
+    def test_failed_sql_changes_nothing(self):
+        from privacy.store import get_pii_columns, run_admin_sql
+        with pytest.raises(Exception):
+            run_admin_sql(f"INSERT INTO {SALES} SELECT 고객명, 금액 FROM {TABLE}; SELECT 1/0")
+        assert get_pii_columns(SALES) == {}
+        assert _select(f"SELECT * FROM {SALES}")["data"] == [
+            {"product": "A", "amount": 10}, {"product": "B", "amount": 20}]
+
+
+class TestChatTable:
+    def test_created_table_can_be_queried(self):
+        from agent.tools.query_db import execute_auto_write
+        assert execute_auto_write("CREATE TABLE test_copy (memo text)")["success"]
+        assert execute_auto_write("INSERT INTO test_copy VALUES ('안녕'), ('문의 010-1234-5678')")["success"]
+        rows = _select("SELECT memo FROM test_copy ORDER BY memo DESC")["data"]
+        assert [row["memo"] for row in rows] == ["안녕", "문의 [전화번호]"]

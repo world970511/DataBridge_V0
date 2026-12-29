@@ -7,7 +7,7 @@
 실행 흐름:
     1. batch_jobs에서 작업 정보 조회
     2. batch_job_history에 실행 시작 기록 (status=running)
-    3. SQL 실행 (execute_command)
+    3. SQL 실행 (privacy.store.run_admin_sql)
     4. 결과 기록 (성공/실패, rows_affected, execution_time)
     5. batch_jobs의 last_run_at, last_status 갱신
 
@@ -38,7 +38,7 @@ def execute_job(job_id: int) -> dict:
 
     마트 갱신 패턴을 지원합니다:
     - 단일 SQL 실행 (CREATE TABLE AS SELECT, INSERT, UPDATE 등)
-    - DROP + CREATE 복합 실행은 별도 처리 불필요 (execute_command가 트랜잭션 관리)
+    - DROP + CREATE 복합 실행은 별도 처리 불필요 (run_admin_sql이 한 트랜잭션으로 처리)
 
     Args:
         job_id: 실행할 작업 ID.
@@ -85,15 +85,9 @@ def execute_job(job_id: int) -> dict:
     start_time = time.time()
 
     try:
-        with get_cursor() as cur:
-            # 배치 전용 타임아웃 설정
-            cur.execute(f"SET statement_timeout = {_BATCH_TIMEOUT * 1000}")
-            cur.execute(sql_text)
-            rows_affected = cur.rowcount if cur.rowcount >= 0 else 0
-
-        # 바뀐 내용의 개인정보를 다시 검사하고 가린 사본을 갱신
-        from privacy.store import sync_tables_in_sql
-        sync_tables_in_sql(sql_text)
+        # 원본 권한으로 실행하고, 개인정보가 옮겨 간 컬럼을 같은 트랜잭션에서 가림
+        from privacy.store import run_admin_sql
+        rows_affected = run_admin_sql(sql_text, timeout_ms=_BATCH_TIMEOUT * 1000)
 
         elapsed = time.time() - start_time
 

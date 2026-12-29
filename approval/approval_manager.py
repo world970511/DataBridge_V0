@@ -329,11 +329,9 @@ def execute_approved(request_id: int) -> dict:
 
         # SQL 실행
         sql = request["sql_text"]
-        affected = execute_command(sql)
-
-        # 바뀐 내용의 개인정보를 다시 검사하고 가린 사본을 갱신
-        from privacy.store import sync_tables_in_sql
-        sync_tables_in_sql(sql)
+        # 원본 권한으로 실행하고, 개인정보가 옮겨 간 컬럼을 같은 트랜잭션에서 가림
+        from privacy.store import run_admin_sql
+        affected = run_admin_sql(sql)
 
         result_summary = f"실행 완료: {affected}행 영향받음"
 

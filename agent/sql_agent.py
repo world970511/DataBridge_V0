@@ -59,7 +59,7 @@ Rules:
 - Use appropriate column aliases that match the user's language
 - Include proper GROUP BY when using aggregate functions
 - Add LIMIT when results might be too many
-- Columns marked [MASKED] hold tokens such as "[이름 3f9a1c2b]" instead of real values. COUNT, DISTINCT, GROUP BY and JOIN on them are accurate, but never compare them with literal values
+- Columns marked [MASKED] hold tokens such as "[이름 3f9a1c2b7d04]" instead of real values. COUNT, DISTINCT, GROUP BY and JOIN on them are accurate, but never compare them with literal values
 
 {schema}
 """

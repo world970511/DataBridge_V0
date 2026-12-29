@@ -2,7 +2,7 @@
 개인정보 탐지 및 가림 처리 모듈 (DB 의존 없음).
 
 컬럼은 두 가지 방식으로 가립니다.
-    - 전체 가림: 값 전체를 "[전화번호 3f9a1c2b]" 같은 표식으로 바꿉니다. 같은 값은 항상
+    - 전체 가림: 값 전체를 "[전화번호 3f9a1c2b7d04]" 같은 표식으로 바꿉니다. 같은 값은 항상
       같은 표식이 되므로 COUNT, GROUP BY, JOIN 결과가 원본과 같습니다.
     - 부분 가림(text): 메모처럼 문장 안에 개인정보가 섞인 경우 해당 부분만 바꿉니다.
 
@@ -25,18 +25,24 @@ KINDS = {
     "birth": "생년월일",
     "address": "주소",
     "text": "개인정보 포함 문장",
+    "derived": "개인정보 파생값",
 }
 
-# 앞뒤에 숫자가 더 붙은 긴 번호의 일부를 잘못 잡지 않도록 경계를 둡니다.
+# 앞뒤에 숫자나 16진수 문자가 붙은 긴 번호, 해시, UUID의 일부를 잘못 잡지 않도록 경계를 둡니다.
+_START, _END = r"(?<![0-9A-Fa-f])", r"(?![0-9A-Fa-f])"
 _RRN = re.compile(
-    r"(?<!\d)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])[-\s]?[1-8]\d{6}(?!\d)"
+    _START + r"\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])[-\s]?[1-8]\d{6}" + _END
 )
 _PHONE = re.compile(
-    r"(?<!\d)(?:\+82[-\s]?1[016789]|01[016789])[-.\s]?\d{3,4}[-.\s]?\d{4}(?!\d)"
+    _START + r"(?:\+82[-\s]?1[016789]|01[016789])[-.\s]?\d{3,4}[-.\s]?\d{4}" + _END
 )
 _EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
-_CARD = re.compile(r"(?<!\d)\d{4}[-\s]?\d{4}[-\s]?\d{4}[-\s]?\d{4}(?!\d)")
-_MASKED = re.compile(r"\[(?:%s)(?: [0-9a-f]{8})?\]" % "|".join(KINDS.values()))
+_CARD = re.compile(_START + r"\d{4}([-\s]?)\d{4}\1\d{4}\1\d{4}" + _END)
+# 위 형식이 들어 있을 수 있는 값만 빠르게 골라내는 조건
+_CANDIDATE = re.compile(r"@|\d[\d\s.\-]{8}")
+_BARCODE_NAME = re.compile(r"바코드|barcode|^(ean|jan|gtin)(13|code|코드)?$")
+_MIN_BARCODES = 5
+_MASKED = re.compile(r"\[(?:%s)(?: [0-9a-f]{12})?\]" % "|".join(KINDS.values()))
 
 # 컬럼명으로 판단하는 규칙. 공백과 밑줄을 제거한 소문자 이름에 적용합니다.
 _NAME_HINTS = [
@@ -70,6 +76,29 @@ def _is_card(match: re.Match) -> bool:
     return _luhn(re.sub(r"\D", "", match.group()))
 
 
+def _is_barcode(digits: str) -> bool:
+    """EAN-13 검증 숫자 확인. 국내 바코드(880...)는 주민등록번호와 자릿수와 형식이 겹칩니다."""
+    total = sum(int(ch) * (3 if i % 2 else 1) for i, ch in enumerate(digits[:12]))
+    return len(digits) == 13 and (10 - total % 10) % 10 == int(digits[12])
+
+
+def _restored_kind(text: str) -> Optional[str]:
+    """
+    숫자로 읽히며 앞자리 0이 사라진 전화번호(010...)와 2000년대생 주민등록번호를 추정.
+
+    금액이나 일련번호와 겹칠 수 있으므로 컬럼 값의 과반이 해당할 때만 사용해야 합니다.
+    """
+    if not (text.isascii() and text.isdigit()):
+        return None
+    if re.fullmatch(r"10[1-9]\d{7}", text):
+        return "phone"
+    if 10 <= len(text) <= 12:
+        restored = text.zfill(13)
+        if _RRN.fullmatch(restored) and restored[6] in "3478":
+            return "rrn"
+    return None
+
+
 def to_text(value: Any) -> str:
     """비교와 가림에 쓸 문자열. 엑셀에서 실수로 읽힌 번호의 '.0'은 제거합니다."""
     text = str(value).strip()
@@ -78,6 +107,8 @@ def to_text(value: Any) -> str:
 
 def _match_kind(text: str) -> tuple[Optional[str], bool]:
     """텍스트에서 찾은 (종류, 값 전체가 그 종류인지)를 반환."""
+    if not _CANDIDATE.search(text):
+        return None, False
     for kind, pattern in (("rrn", _RRN), ("card", _CARD), ("phone", _PHONE), ("email", _EMAIL)):
         for match in pattern.finditer(text):
             if kind == "card" and not _is_card(match):
@@ -86,9 +117,13 @@ def _match_kind(text: str) -> tuple[Optional[str], bool]:
     return None, False
 
 
+def _normalize_name(column: str) -> str:
+    return re.sub(r"[\s_]+", "", str(column)).lower()
+
+
 def kind_from_name(column: str) -> Optional[str]:
     """컬럼명만으로 추정한 개인정보 종류."""
-    normalized = re.sub(r"[\s_]+", "", str(column)).lower()
+    normalized = _normalize_name(column)
     for kind, pattern in _NAME_HINTS:
         if pattern.search(normalized):
             return kind
@@ -101,8 +136,10 @@ def detect_column(column: str, values: Iterable[Any]) -> Optional[str]:
 
     값의 과반이 통째로 한 종류의 번호이면 그 종류로, 일부 값에만 섞여 있으면
     "text"로 봅니다. 이미 가려진 값만 있는 컬럼은 다시 가리지 않습니다.
+    주민등록번호로 보이는 값이 모두 유효한 바코드이면 바코드 컬럼으로 봅니다.
     """
-    total, full, partial = 0, {}, False
+    total, full, restored, partial = 0, {}, {}, False
+    rrn_values: set[str] = set()
     for value in values:
         if value is None or value != value:
             continue
@@ -113,16 +150,27 @@ def detect_column(column: str, values: Iterable[Any]) -> Optional[str]:
         kind, is_full = _match_kind(text)
         if kind and is_full:
             full[kind] = full.get(kind, 0) + 1
+            if kind == "rrn":
+                rrn_values.add(text)
         elif kind:
             partial = True
+        else:
+            guess = _restored_kind(text)
+            if guess:
+                restored[guess] = restored.get(guess, 0) + 1
 
     if not total:
         return None
     hinted = kind_from_name(column)
     if hinted:
         return hinted
-    if full:
-        kind, count = max(full.items(), key=lambda item: item[1])
+    enough = len(rrn_values) >= _MIN_BARCODES or _BARCODE_NAME.search(_normalize_name(column))
+    if rrn_values and enough and all(_is_barcode(value) for value in rrn_values):
+        del full["rrn"]
+        restored.pop("rrn", None)
+    counts = {kind: full.get(kind, 0) + restored.get(kind, 0) for kind in {*full, *restored}}
+    if counts:
+        kind, count = max(counts.items(), key=lambda item: item[1])
         if count * 2 > total:
             return kind
     return "text" if full or partial else None
@@ -150,7 +198,7 @@ def mask_value(kind: str, value: Any, key: Optional[bytes] = None) -> Optional[s
     """
     값을 가린 문자열을 반환.
 
-    key가 있으면 같은 값에 같은 8자리 표식을 붙입니다. 번호류는 하이픈 유무가 달라도
+    key가 있으면 같은 값에 같은 12자리 표식을 붙입니다. 번호류는 하이픈 유무가 달라도
     같은 표식이 됩니다. key를 모르면 표식으로 원래 값을 추측해 확인할 수 없습니다.
     """
     if value is None or value != value:
@@ -169,7 +217,9 @@ def mask_value(kind: str, value: Any, key: Optional[bytes] = None) -> Optional[s
         if kind == "phone":
             # 엑셀에서 앞자리 0이 사라진 번호와 +82 표기를 같은 번호로 취급
             normalized = re.sub(r"^(82|0)(?=1)", "", normalized)
-    token = hmac.new(key, f"{kind}:{normalized}".encode(), hashlib.sha256).hexdigest()[:8]
+        elif kind == "rrn":
+            normalized = normalized.zfill(13)
+    token = hmac.new(key, f"{kind}:{normalized}".encode(), hashlib.sha256).hexdigest()[:12]
     return f"[{label} {token}]"
 
 

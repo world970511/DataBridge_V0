@@ -12,7 +12,7 @@ SQL SELECT 쿼리 검증 및 안전 실행 도구.
 
 의존 모듈:
     - config.settings: get_settings() → AgentConfig(max_query_rows, query_timeout)
-    - db.connection: get_cursor(dict_cursor=True) — 커서 획득
+    - privacy.store: 권한이 제한된 계정과 관리자 계정으로 SQL 실행
     - db.external.registry: 외부 DB 라우팅 (선택적)
 
 사용 예시:
@@ -30,9 +30,8 @@ import re
 from psycopg2.errors import InsufficientPrivilege
 
 from config.settings import get_settings
-from db.connection import execute_command
 from privacy.detector import mask_rows
-from privacy.store import get_mask_key, reader_cursor, sync_tables_in_sql, writer_execute
+from privacy.store import get_mask_key, reader_cursor, run_admin_sql, writer_execute
 
 logger = logging.getLogger(__name__)
 
@@ -335,8 +334,7 @@ def execute_write(sql: str) -> dict:
         return {"success": False, "rows_affected": 0, "error": "다중 SQL 문은 허용되지 않습니다.", "sql": sql}
 
     try:
-        affected = execute_command(sql)
-        sync_tables_in_sql(sql)
+        affected = run_admin_sql(sql)
         logger.info(f"Write SQL executed: {affected} rows affected")
         return {
             "success": True,
@@ -353,6 +351,27 @@ def execute_write(sql: str) -> dict:
             "error": error_msg,
             "sql": sql,
         }
+
+
+def _register_created(table_name: str):
+    """채팅으로 만든 테이블을 카탈로그에 등록해 이후 질문에서 조회할 수 있게 함."""
+    from agent.tools.create_mart import _inspect_mart_table
+    from catalog.catalog import register_table
+
+    try:
+        row_count, column_count, columns = _inspect_mart_table(table_name)
+        register_table(
+            table_name=table_name,
+            source_file=f"chat:{table_name}",
+            file_type="sql",
+            row_count=row_count,
+            column_count=column_count,
+            columns_json=columns,
+            description=f"[채팅으로 생성] {table_name}",
+        )
+    except Exception:
+        # 등록하지 못한 테이블은 조회가 차단되며, 다음 쓰기 때 다시 등록을 시도함
+        logger.exception(f"Failed to register created table: {table_name}")
 
 
 def execute_auto_write(sql: str) -> dict:
@@ -372,7 +391,9 @@ def execute_auto_write(sql: str) -> dict:
 
     timeout_ms = get_settings().agent.query_timeout * 1000
     try:
-        affected = writer_execute(sql, timeout_ms)
+        affected, created = writer_execute(sql, timeout_ms)
+        for table_name in created:
+            _register_created(table_name)
         logger.info(f"Auto-allowed SQL executed: {affected} rows affected")
         return {**result, "success": True, "rows_affected": affected}
     except InsufficientPrivilege as e:
