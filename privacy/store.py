@@ -41,7 +41,7 @@ SYSTEM_TABLES = frozenset({
     "users", "catalog_tables", "catalog_documents", "document_chunks", "catalog_images",
     "audit_log", "batch_jobs", "batch_job_history", "approval_requests", "file_process_log",
     "llm_settings", "notification_subscriptions", "notification_log",
-    "file_load_state", "scheduler_state",
+    "file_load_state", "scheduler_state", "chat_sessions", "chat_messages",
     "pii_columns", "pii_access_grants", "privacy_key",
 })
 
