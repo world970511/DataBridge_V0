@@ -172,7 +172,12 @@ CREATE TABLE IF NOT EXISTS batch_jobs (
     id              SERIAL PRIMARY KEY,
     job_name        VARCHAR(255) NOT NULL UNIQUE,
     description     TEXT,
+    job_type        VARCHAR(50) NOT NULL DEFAULT 'sql',
+    -- sql 또는 jobs/tasks/에 등록된 작업 이름 (예: web_fetch)
+    params          JSONB NOT NULL DEFAULT '{}',
+    -- sql 이외 작업의 설정값
     sql_text        TEXT NOT NULL,
+    -- job_type이 sql이 아니면 빈 문자열
     cron_expr       VARCHAR(100) NOT NULL,
     -- cron 표현식: "0 7 * * *" = 매일 07:00
     is_active       BOOLEAN DEFAULT TRUE,

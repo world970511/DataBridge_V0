@@ -6,5 +6,7 @@ batch_jobs 테이블에 등록된 활성 작업을 cron 표현식에 따라 주�
 
 구성 모듈:
     - scheduler: cron 스케줄러 (worker 프로세스에서 실행, UI는 DB를 통해 상태 조회·제어)
-    - executor: 배치 SQL 실행 엔진 (이력 기록, 에러 처리)
+    - executor: 배치 작업 실행 엔진 (이력 기록, 에러 처리)
+    - tasks/: SQL 이외의 작업 종류 (웹 수집, 직접 만든 작업)
+    - storage: 수집 결과를 테이블에 저장
 """

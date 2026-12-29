@@ -833,6 +833,9 @@ def _process_job_query(question: str, user_id: str) -> dict:
         배치 작업 관리 결과 딕셔너리.
     """
     from agent.tools.manage_jobs import list_jobs, get_recent_history
+    from jobs.scheduler import get_timezone
+
+    tz = get_timezone()
 
     question_lower = question.lower()
 
@@ -844,7 +847,7 @@ def _process_job_query(question: str, user_id: str) -> dict:
             for h in history:
                 status_icon = "✅" if h["status"] == "success" else "❌"
                 job_name = h.get("job_name", f"job#{h['job_id']}")
-                started = h["started_at"].strftime("%Y-%m-%d %H:%M") if h.get("started_at") else "-"
+                started = h["started_at"].astimezone(tz).strftime("%Y-%m-%d %H:%M") if h.get("started_at") else "-"
                 elapsed = f"{h['execution_time']:.1f}s" if h.get("execution_time") else "-"
                 lines.append(f"  {status_icon} {job_name} | {started} | {elapsed} | {h.get('rows_affected', 0)}행")
             answer = f"📋 최근 배치 작업 실행 이력 ({len(history)}건):\n" + "\n".join(lines)
@@ -865,7 +868,7 @@ def _process_job_query(question: str, user_id: str) -> dict:
         for j in jobs:
             active_icon = "🟢" if j["is_active"] else "🔴"
             last_status = j.get("last_status") or "미실행"
-            last_run = j["last_run_at"].strftime("%Y-%m-%d %H:%M") if j.get("last_run_at") else "미실행"
+            last_run = j["last_run_at"].astimezone(tz).strftime("%Y-%m-%d %H:%M") if j.get("last_run_at") else "미실행"
             lines.append(
                 f"  {active_icon} [{j['id']}] {j['job_name']}\n"
                 f"      cron: {j['cron_expr']} | 마지막: {last_run} ({last_status})\n"

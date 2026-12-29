@@ -2,7 +2,7 @@
 기존 배포에도 필요한 테이블을 기동 시 자동 생성하는 모듈.
 
 db/init.sql은 PostgreSQL 볼륨이 비어 있을 때만 실행되므로, 이미 운영 중인 배포에
-새로 추가된 테이블은 이 모듈이 CREATE TABLE IF NOT EXISTS로 만듭니다.
+새로 추가된 테이블과 컬럼은 이 모듈이 만듭니다.
 """
 
 import logging
@@ -28,6 +28,9 @@ CREATE TABLE IF NOT EXISTS scheduler_state (
     heartbeat_at TIMESTAMPTZ
 );
 INSERT INTO scheduler_state (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
+
+ALTER TABLE batch_jobs ADD COLUMN IF NOT EXISTS job_type VARCHAR(50) NOT NULL DEFAULT 'sql';
+ALTER TABLE batch_jobs ADD COLUMN IF NOT EXISTS params JSONB NOT NULL DEFAULT '{}';
 """
 
 

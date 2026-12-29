@@ -305,6 +305,7 @@ def _render_jobs_tab():
         get_job_history, get_recent_history,
     )
     from jobs.scheduler import get_status, get_timezone, set_enabled
+    from jobs.tasks import SQL_TYPE, clean_params, list_tasks, load_errors
     from auth.session import get_current_user
 
     st.caption("배치 작업의 등록·실행·이력을 관리합니다.")
@@ -343,20 +344,46 @@ def _render_jobs_tab():
 
     with col_add:
         st.markdown("### ➕ 작업 등록")
-        with st.form("add_job_form", clear_on_submit=True):
-            job_name = st.text_input("작업명", placeholder="예: daily_sales_refresh")
-            job_desc = st.text_input("설명", placeholder="예: 일별 매출 마트 갱신")
-            job_sql = st.text_area("SQL", height=120, placeholder="CREATE TABLE mart_... AS SELECT ...")
+        for module, error in load_errors().items():
+            st.warning(f"작업 파일을 읽지 못했습니다: {module} ({error})")
+        tasks = {t.name: t for t in list_tasks()}
+        job_type = st.selectbox(
+            "작업 종류", [SQL_TYPE, *tasks],
+            format_func=lambda name: "SQL 실행" if name == SQL_TYPE else tasks[name].label,
+        )
+        # 미리보기 때는 입력을 유지하고, 등록을 마치면 키를 바꿔 폼을 비움
+        key_suffix = f"{job_type}_{st.session_state.get('job_form_version', 0)}"
+        job_sql, job_params, previewed = "", {}, False
+        with st.form(f"add_job_form_{key_suffix}"):
+            job_name = st.text_input("작업명", placeholder="예: daily_sales_refresh", key=f"job_name_{key_suffix}")
+            job_desc = st.text_input("설명", placeholder="예: 일별 매출 마트 갱신", key=f"job_desc_{key_suffix}")
+            if job_type == SQL_TYPE:
+                job_sql = st.text_area("SQL", height=120, placeholder="CREATE TABLE mart_... AS SELECT ...")
+            else:
+                job_params = _render_task_params(tasks[job_type], key_suffix)
             job_cron = st.text_input("Cron 표현식", placeholder="0 7 * * *")
             st.caption(
                 f"분 시 일 월 요일 — 시간대 {tz}  \n"
                 "`0 7 * * *` = 매일 07:00, `0 9 * * 1` = 매주 월요일 09:00 (요일: 0·7=일, 1=월 … 6=토)"
             )
+            if job_type != SQL_TYPE and tasks[job_type].preview:
+                previewed = st.form_submit_button("👀 미리보기", use_container_width=True)
             submitted = st.form_submit_button("등록", use_container_width=True)
 
+        if previewed:
+            _render_task_preview(tasks[job_type], job_params)
+
         if submitted:
-            if not job_name or not job_sql or not job_cron:
-                st.error("작업명, SQL, Cron은 필수입니다.")
+            problem = None
+            if not job_name or not job_cron or (job_type == SQL_TYPE and not job_sql):
+                problem = "작업명, SQL, Cron은 필수입니다." if job_type == SQL_TYPE else "작업명과 Cron은 필수입니다."
+            elif job_type != SQL_TYPE:
+                try:
+                    clean_params(job_type, job_params)
+                except ValueError as e:
+                    problem = str(e)
+            if problem:
+                st.error(problem)
             else:
                 user = get_current_user()
                 username = user.get("username", "admin") if user else "admin"
@@ -366,9 +393,11 @@ def _render_jobs_tab():
                     sql_text=job_sql,
                     cron_expr=job_cron.strip(),
                     created_by=username,
+                    job_type=job_type,
+                    params=job_params,
                 )
                 if new_id:
-                    st.success(f"작업 등록 완료 (ID: {new_id})")
+                    st.session_state["job_form_version"] = st.session_state.get("job_form_version", 0) + 1
                     st.rerun()
                 else:
                     st.error("작업 등록 실패 — 중복된 이름이거나 Cron 형식이 잘못되었습니다.")
@@ -396,7 +425,12 @@ def _render_jobs_tab():
                 ):
                     # 작업 상세
                     st.markdown(f"**설명:** {job.get('description') or '—'}")
-                    st.code(job["sql_text"], language="sql")
+                    if job["job_type"] == SQL_TYPE:
+                        st.code(job["sql_text"], language="sql")
+                    else:
+                        task_info = tasks.get(job["job_type"])
+                        st.markdown(f"**작업 종류:** {task_info.label if task_info else job['job_type'] + ' (파일 없음)'}")
+                        st.json(job["params"])
                     st.caption(
                         f"생성자: {job.get('created_by', '—')} | "
                         f"생성일: {local_time(job.get('created_at'))}"
@@ -483,6 +517,40 @@ def _render_jobs_tab():
             st.dataframe(df_display, use_container_width=True, hide_index=True)
     else:
         st.info("실행 이력이 없습니다.")
+
+
+def _render_task_params(task, key_suffix: str) -> dict:
+    """작업의 설정값 입력 항목을 그리고 입력한 값을 반환."""
+    values = {}
+    for param in task.params:
+        options = {"key": f"param_{param.name}_{key_suffix}", "help": param.help or None}
+        if param.choices:
+            values[param.name] = st.selectbox(
+                param.label, param.choices, index=param.choices.index(param.default), **options)
+        elif isinstance(param.default, bool):
+            values[param.name] = st.checkbox(param.label, value=param.default, **options)
+        elif isinstance(param.default, int):
+            values[param.name] = st.number_input(param.label, value=param.default, step=1, **options)
+        else:
+            values[param.name] = st.text_input(param.label, value=param.default, **options)
+    return values
+
+
+def _render_task_preview(task, params: dict):
+    """저장하지 않고 수집 결과의 앞부분만 표시."""
+    from jobs.tasks import clean_params
+
+    try:
+        with st.spinner("가져오는 중..."):
+            rows = task.preview(clean_params(task.name, params))
+    except ValueError as e:
+        st.error(str(e))
+    except Exception as e:
+        logger.exception("Task preview failed")
+        st.error(f"미리보기 실패: {type(e).__name__}")
+    else:
+        st.caption(f"{len(rows)}행 × {len(rows.columns)}컬럼 중 앞부분 (저장되지 않음)")
+        st.dataframe(rows.head(20), use_container_width=True, hide_index=True)
 
 
 def _render_notification_tab():
