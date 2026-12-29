@@ -208,6 +208,26 @@ class TestSqlAgentProcessApproval:
         assert result["sql_category"] == SqlCategory.NEEDS_APPROVAL.value
         assert result["approval_id"] == 99
 
+    @patch("agent.sql_agent.execute_write")
+    @patch("agent.sql_agent.create_request")
+    @patch("agent.sql_agent.generate")
+    @patch("agent.sql_agent.get_all_tables_summary")
+    @patch("agent.sql_agent.log_action")
+    def test_update_triggers_approval_without_execution(
+        self, mock_log, mock_schema, mock_gen, mock_create, mock_write
+    ):
+        """UPDATE SQL은 실행되지 않고 승인 요청만 생성합니다."""
+        mock_schema.return_value = "## 테이블\n### sales"
+        mock_gen.return_value = "```sql\nUPDATE sales SET amount = 0\n```"
+        mock_create.return_value = 7
+
+        result = process("매출을 0으로 바꿔줘", user_id="kim")
+
+        assert result["sql_category"] == SqlCategory.NEEDS_APPROVAL.value
+        assert result["approval_id"] == 7
+        mock_create.assert_called_once()
+        mock_write.assert_not_called()
+
 
 # ============================================
 # process() 파이프라인 테스트 — FORBIDDEN

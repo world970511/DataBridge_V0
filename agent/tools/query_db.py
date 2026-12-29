@@ -285,10 +285,11 @@ def execute_select(sql: str) -> dict:
 
 def execute_write(sql: str) -> dict:
     """
-    승인된 쓰기 SQL(INSERT, CREATE, UPDATE 등)을 실행.
+    승인 없이 실행할 수 있는 쓰기 SQL(CREATE, INSERT)을 실행.
 
-    approval_manager를 통해 승인된 SQL만 이 함수로 실행해야 합니다.
-    직접 호출은 보안 위험이 있으므로, 반드시 승인 워크플로우를 거쳐야 합니다.
+    이 함수는 위험도를 검사하지 않습니다. 호출 전에 classify_sql()의 AUTO_ALLOWED
+    판정이나 마트 SQL 검증을 통과한 SQL만 전달해야 합니다.
+    승인이 필요한 SQL은 approval_manager.execute_approved()가 실행합니다.
 
     SELECT 쿼리는 execute_select()를 사용해야 하며, 이 함수는 거부합니다.
     주석과 다중 문장도 차단합니다.

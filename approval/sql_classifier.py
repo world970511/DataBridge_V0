@@ -1,14 +1,14 @@
 """
 SQL 문 4단계 위험도 분류 모듈.
 
-LLM이 생성한 SQL 문의 첫 키워드를 분석하여 4단계 위험도로 분류합니다.
+LLM이 생성한 SQL 문에 포함된 키워드를 분석하여 4단계 위험도로 분류합니다.
 agent/tools/query_db.py의 validate_sql() 패턴을 참고하되, SELECT 이외의
 SQL도 허용하는 확장된 분류 체계입니다.
 
 4단계 분류:
     SAFE           : SELECT — 데이터 조회만 (읽기 전용)
     AUTO_ALLOWED   : CREATE TABLE, INSERT — 데이터 입력/테이블 생성 (승인 없이 실행)
-    NEEDS_APPROVAL : DROP, DELETE, TRUNCATE, ALTER — 데이터 삭제/변경 (관리자 승인 필요)
+    NEEDS_APPROVAL : UPDATE, DROP, DELETE, TRUNCATE, ALTER — 데이터 수정/삭제, 구조 변경 (관리자 승인 필요)
     FORBIDDEN      : GRANT, REVOKE, EXECUTE, COPY, LOAD 등 — 보안 위험 (항상 차단)
 
 의존 모듈: 없음 (표준 라이브러리만 사용)
@@ -39,7 +39,7 @@ class SqlCategory(str, Enum):
     Attributes:
         SAFE: 읽기 전용 SELECT. 즉시 실행 가능.
         AUTO_ALLOWED: CREATE TABLE, INSERT. 승인 없이 자동 실행 허용.
-        NEEDS_APPROVAL: DROP, DELETE, TRUNCATE, ALTER. 관리자 승인 필요.
+        NEEDS_APPROVAL: UPDATE, DROP, DELETE, TRUNCATE, ALTER. 관리자 승인 필요.
         FORBIDDEN: GRANT, REVOKE, EXECUTE, COPY 등. 항상 차단.
     """
     SAFE = "SAFE"
@@ -57,15 +57,16 @@ _FORBIDDEN_KEYWORDS = re.compile(
     re.IGNORECASE,
 )
 
-# 관리자 승인이 필요한 SQL 키워드 (데이터 삭제/변경)
+# 관리자 승인이 필요한 SQL 키워드 (데이터 수정/삭제, 구조 변경)
+# 문장 전체에서 찾으므로 INSERT ... ON CONFLICT DO UPDATE처럼 기존 행을 덮어쓰는 SQL도 포함됩니다.
 _NEEDS_APPROVAL_KEYWORDS = re.compile(
-    r"\b(DROP|DELETE|TRUNCATE|ALTER)\b",
+    r"\b(UPDATE|DROP|DELETE|TRUNCATE|ALTER)\b",
     re.IGNORECASE,
 )
 
 # 승인 없이 자동 실행 가능한 SQL 키워드 (데이터 입력/구조 생성)
 _AUTO_ALLOWED_KEYWORDS = re.compile(
-    r"\b(CREATE|INSERT|UPDATE)\b",
+    r"\b(CREATE|INSERT)\b",
     re.IGNORECASE,
 )
 
@@ -125,7 +126,7 @@ def classify_sql(sql: str) -> tuple[SqlCategory, str]:
     if sql_body.upper().startswith("SELECT"):
         return SqlCategory.SAFE, "안전한 SELECT 쿼리"
 
-    # 4. AUTO_ALLOWED (CREATE, INSERT, UPDATE)
+    # 4. AUTO_ALLOWED (CREATE, INSERT)
     auto_match = _AUTO_ALLOWED_KEYWORDS.search(sql_body)
     if auto_match:
         keyword = auto_match.group(1).upper()

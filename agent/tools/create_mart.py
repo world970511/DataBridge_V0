@@ -360,7 +360,8 @@ def _validate_mart_sql(sql: str) -> str:
     금지:
     - 주석
     - 다중 문장
-    - DROP, DELETE, TRUNCATE, ALTER, GRANT 등
+    - UPDATE, DROP, DELETE, TRUNCATE, ALTER, GRANT 등
+      (WITH 절 안의 UPDATE가 승인 없이 원본을 수정하는 것도 차단)
     - AS SELECT가 없는 CREATE TABLE (직접 테이블 정의)
     """
     cleaned = sql.strip()
@@ -383,7 +384,7 @@ def _validate_mart_sql(sql: str) -> str:
 
     # 위험 키워드 차단
     forbidden = re.compile(
-        r"\b(DROP|DELETE|TRUNCATE|ALTER|GRANT|REVOKE|EXECUTE|EXEC|COPY|LOAD)\b",
+        r"\b(UPDATE|DROP|DELETE|TRUNCATE|ALTER|GRANT|REVOKE|EXECUTE|EXEC|COPY|LOAD)\b",
         re.IGNORECASE,
     )
     match = forbidden.search(sql_body)

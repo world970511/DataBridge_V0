@@ -12,6 +12,7 @@ from unittest.mock import patch, MagicMock
 
 import pytest
 
+from agent.tools.create_mart import _validate_mart_sql
 from agent.tools.query_db import validate_sql
 from agent.tools.list_tables import (
     get_all_tables_summary, get_table_names, get_table_tags,
@@ -120,6 +121,28 @@ class TestValidateSql:
         """GRANT는 거부됩니다."""
         is_valid, msg = validate_sql("GRANT ALL ON sales TO public")
         assert is_valid is False
+
+
+# ============================================
+# _validate_mart_sql() 테스트
+# ============================================
+
+@pytest.mark.unit
+class TestValidateMartSql:
+    """_validate_mart_sql() — 마트 생성 SQL 검증 테스트."""
+
+    def test_create_table_as_select_allowed(self):
+        """CREATE TABLE ... AS SELECT는 허용됩니다."""
+        sql = "CREATE TABLE mart_sales AS SELECT id, updated_at FROM sales"
+        assert _validate_mart_sql(sql) == ""
+
+    def test_update_in_cte_rejected(self):
+        """WITH 절에 숨은 UPDATE는 승인을 우회하므로 거부됩니다."""
+        sql = (
+            "CREATE TABLE mart_x AS WITH u AS (UPDATE sales SET amount = 0 RETURNING *), "
+            "v AS (SELECT 'as select') SELECT * FROM u"
+        )
+        assert "UPDATE" in _validate_mart_sql(sql)
 
 
 # ============================================
