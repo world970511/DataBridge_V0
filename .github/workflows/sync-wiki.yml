@@ -22,16 +22,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
       - name: Copy docs/wiki to the wiki
         env:
           GH_TOKEN: ${{ github.token }}
+        # actions/checkout은 저장소에 남은 .claude/worktrees 항목을 깨진 submodule로 보고 실패하므로 직접 clone
         run: |
-          git clone --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.wiki.git" wiki
-          cp docs/wiki/*.md wiki/
+          url="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}"
+          git clone --depth 1 --branch main "${url}.git" repo
+          git clone --depth 1 "${url}.wiki.git" wiki
+          cp repo/docs/wiki/*.md wiki/
+          source_sha=$(git -C repo rev-parse --short HEAD)
           cd wiki
           git add -A
           if git diff --cached --quiet; then
@@ -40,5 +40,5 @@ jobs:
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -m "docs: docs/wiki 동기화 (${GITHUB_SHA::7})"
+          git commit -m "docs: docs/wiki 동기화 (${source_sha})"
           git push
